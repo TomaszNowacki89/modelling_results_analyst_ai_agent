@@ -1,0 +1,5 @@
+# Project Dependencies
+"""
+This `requirements.txt` file specifies all Python package dependencies required for the Notebook Automation Analysis project. Install all dependencies using:
+pip install -r requirements.txt
+"""
