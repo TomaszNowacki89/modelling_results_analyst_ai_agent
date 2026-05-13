@@ -7,12 +7,15 @@ Period format is YYWW (e.g. 2501 = 2025 week 1).
 Both datasets share two seasonal peaks per year:
   - Children's Day (1 June, ~week 22)
   - Christmas (~week 51-52)
+
+Data covers 2025 week 1 through 2026 week 52.
 """
 
 import math
 import os
 import random
 import sqlite3
+from datetime import date
 
 random.seed(42)
 
@@ -21,6 +24,14 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "simulation.db")
 # ISO week numbers for the two seasonal peaks
 CHILDREN_DAY_WEEK = 22
 XMAS_WEEK = 51
+
+# Year range to simulate
+START_YEAR = 2025
+END_YEAR = 2026
+
+
+def _weeks_in_year(year: int) -> int:
+    return date(year, 12, 28).isocalendar().week
 
 
 def _seasonal_factor(week: int, peak: int, amplitude: float, spread: float) -> float:
@@ -37,37 +48,39 @@ def _toy_sales(week: int, base: int, children_amp: float, xmas_amp: float) -> in
 
 
 def generate_modelling_rows() -> list[tuple]:
-    """Weekly toy sales for Babyfun and Happybaby, weeks 2501-2552."""
+    """Weekly toy sales for Babyfun and Happybaby, 2025-2026."""
     rows = []
     companies = {
         "Babyfun": {"base": 160, "children_amp": 1.8, "xmas_amp": 2.6},
         "Happybaby": {"base": 210, "children_amp": 1.6, "xmas_amp": 2.4},
     }
-    for week_num in range(1, 53):
-        period = 2500 + week_num
-        for company, params in companies.items():
-            sold = _toy_sales(
-                week_num,
-                params["base"],
-                params["children_amp"],
-                params["xmas_amp"],
-            )
-            rows.append((company, sold, period))
+    for year in range(START_YEAR, END_YEAR + 1):
+        for week_num in range(1, _weeks_in_year(year) + 1):
+            period = (year % 100) * 100 + week_num
+            for company, params in companies.items():
+                sold = _toy_sales(
+                    week_num,
+                    params["base"],
+                    params["children_amp"],
+                    params["xmas_amp"],
+                )
+                rows.append((company, sold, period))
     return rows
 
 
 def generate_market_rows() -> list[tuple]:
-    """Weekly UK country-level toy sales, weeks 2501-2552."""
+    """Weekly UK country-level toy sales, 2025-2026."""
     rows = []
-    for week_num in range(1, 53):
-        period = 2500 + week_num
-        sold = _toy_sales(
-            week_num,
-            base=68_000,
-            children_amp=1.5,
-            xmas_amp=2.2,
-        )
-        rows.append(("UK", sold, period))
+    for year in range(START_YEAR, END_YEAR + 1):
+        for week_num in range(1, _weeks_in_year(year) + 1):
+            period = (year % 100) * 100 + week_num
+            sold = _toy_sales(
+                week_num,
+                base=68_000,
+                children_amp=1.5,
+                xmas_amp=2.2,
+            )
+            rows.append(("UK", sold, period))
     return rows
 
 
