@@ -1,13 +1,15 @@
 import os
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from openai import OpenAI
+from pydantic import BaseModel
 
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
 from data.db_fetcher import ProductionData, fetch_production_data
+from data.rag_audit import log_rag_run
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
 
@@ -15,13 +17,40 @@ _MODEL = "gpt-4o-mini"
 _RULES_PATH = Path(__file__).parent / "rules.md"
 _STAT_WEEKS = 26
 
-_RAG_EMOJI = {
-    RAGColor.green: "🟢",
-    RAGColor.yellow: "🟡",
-    RAGColor.special_yellow: "🟡*",
-    RAGColor.red: "🔴",
+_RAG_SYMBOL = {
+    RAGColor.green: "🟢 GREEN",
+    RAGColor.yellow: "🟡 YELLOW",
+    RAGColor.special_yellow: "🟡 SPECIAL YELLOW",
+    RAGColor.red: "🔴 RED",
 }
 
+
+# ------------------------------------------------------------------
+# Structured output models for the LLM decision
+# ------------------------------------------------------------------
+
+class LLMConditions(BaseModel):
+    condition_1_stat_range_met: bool
+    condition_2_market_trend_met: bool
+    condition_3_relative_change_met: bool
+    condition_4_data_share_met: bool
+
+
+class LLMCompanyVerdict(BaseModel):
+    company: str
+    conditions: LLMConditions
+    color: RAGColor
+    justification: str
+
+
+class LLMDecision(BaseModel):
+    verdicts: list[LLMCompanyVerdict]
+    narrative: str
+
+
+# ------------------------------------------------------------------
+# Agent state
+# ------------------------------------------------------------------
 
 @dataclass
 class AgentState:
@@ -29,16 +58,21 @@ class AgentState:
     stats: StatisticalAssessment
     changes: PeriodChangeAssessment
     trend: MarketTrendAssessment
-    rag: RAGAssessment
-    narrative: str = ""
+    python_rag: RAGAssessment
+    llm_decision: LLMDecision = field(default=None)
 
+
+# ------------------------------------------------------------------
+# Agent
+# ------------------------------------------------------------------
 
 class ModellingAgent:
     """Observe → Think → Act agent for weekly modelling results review.
 
-    All assessment calculations are performed deterministically in Python.
-    The LLM acts as an analyst eyeballing the finished results and writing
-    a plain-language narrative — it does not perform any computation.
+    The LLM reads all pre-computed metrics and the acceptance rules, then
+    assigns the RAG colour for each company and writes a narrative.
+    The Python RAG engine (rag.py) runs silently as a cross-check and every
+    run is logged to data/rag_audit.db for future learning.
     """
 
     def __init__(self) -> None:
@@ -46,7 +80,7 @@ class ModellingAgent:
         self._rules = _RULES_PATH.read_text(encoding="utf-8")
 
     # ------------------------------------------------------------------
-    # Observe — collect all pre-computed assessments
+    # Observe
     # ------------------------------------------------------------------
 
     def observe(self) -> AgentState:
@@ -54,54 +88,98 @@ class ModellingAgent:
         stats = fetch_statistical_assessment(weeks=_STAT_WEEKS)
         changes = compute_period_change(data)
         trend = compute_market_trend(data)
-        rag = compute_rag(stats, changes, trend)
-        return AgentState(data=data, stats=stats, changes=changes, trend=trend, rag=rag)
+        python_rag = compute_rag(stats, changes, trend)
+        return AgentState(
+            data=data,
+            stats=stats,
+            changes=changes,
+            trend=trend,
+            python_rag=python_rag,
+        )
 
     # ------------------------------------------------------------------
-    # Think — LLM narrates the pre-computed results
+    # Think — LLM applies the rules and decides the colour
     # ------------------------------------------------------------------
 
-    def think(self, state: AgentState) -> str:
-        prompt = _build_prompt(state)
-        response = self._client.chat.completions.create(
+    def think(self, state: AgentState) -> LLMDecision:
+        prompt = _build_prompt(state, self._rules)
+        completion = self._client.beta.chat.completions.parse(
             model=_MODEL,
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.2,
+            response_format=LLMDecision,
+            temperature=0,
         )
-        return response.choices[0].message.content.strip()
+        return completion.choices[0].message.parsed
 
     # ------------------------------------------------------------------
-    # Act — print the report
+    # Act — display LLM verdict, log audit comparison
     # ------------------------------------------------------------------
 
     def act(self, state: AgentState) -> None:
-        prod = state.rag.prod_period
+        decision = state.llm_decision
+        prod = state.python_rag.prod_period
+
         print(f"\n{'=' * 64}")
         print(f"  Production Period {prod} — Modelling Results Review")
         print(f"{'=' * 64}")
 
-        print("\n── RAG Status ──")
-        for r in state.rag.results:
-            symbol = _RAG_EMOJI.get(r.color, r.color.value.upper())
-            print(f"  {r.company:12s}  {symbol}  {r.color.value.upper()}")
-            print(f"               {r.justification}")
+        print("\n── RAG Verdict (LLM) ──")
+        for v in decision.verdicts:
+            print(f"  {v.company:12s}  {_RAG_SYMBOL.get(v.color, v.color.value.upper())}")
+            print(f"               {v.justification}")
+
+        print("\n── Python Cross-check ──")
+        for r in state.python_rag.results:
+            symbol = _RAG_SYMBOL.get(r.color, r.color.value.upper())
+            print(f"  {r.company:12s}  {symbol}")
 
         print("\n── Analyst Narrative ──")
-        print(state.narrative)
+        print(decision.narrative)
         print(f"{'=' * 64}\n")
+
+        # Log LLM vs Python for future learning
+        llm_rows = [
+            {
+                "company": v.company,
+                "color": v.color.value,
+                "justification": v.justification,
+                "conditions": {
+                    "c1": v.conditions.condition_1_stat_range_met,
+                    "c2": v.conditions.condition_2_market_trend_met,
+                    "c3": v.conditions.condition_3_relative_change_met,
+                    "c4": v.conditions.condition_4_data_share_met,
+                },
+            }
+            for v in decision.verdicts
+        ]
+        python_rows = [
+            {
+                "company": r.company,
+                "color": r.color.value,
+                "justification": r.justification,
+                "conditions": {
+                    "c1": r.stat_range_condition.met,
+                    "c2": r.market_trend_condition.met,
+                    "c3": r.relative_change_condition.met,
+                    "c4": r.data_share_condition.met,
+                },
+            }
+            for r in state.python_rag.results
+        ]
+        log_rag_run(prod, llm_rows, python_rows)
 
     # ------------------------------------------------------------------
     # Run loop
     # ------------------------------------------------------------------
 
-    def run(self) -> str:
+    def run(self) -> LLMDecision:
         state = self.observe()
-        state.narrative = self.think(state)
+        state.llm_decision = self.think(state)
         self.act(state)
-        return state.narrative
+        return state.llm_decision
 
 
 # ------------------------------------------------------------------
@@ -110,32 +188,16 @@ class ModellingAgent:
 
 _SYSTEM_PROMPT = textwrap.dedent("""\
     You are a senior data analyst reviewing weekly toy sales modelling results.
-    All calculations have already been performed for you — do NOT recompute anything.
-    Your sole job is to write a concise, professional narrative (bullet points) that
-    explains what the pre-computed results mean and whether the results should be
-    accepted, reviewed, or rejected.
+    All metrics have been pre-computed for you. Your job is to:
+      1. Apply the RAG rules provided to assign a colour (green, yellow,
+         special_yellow, or red) to each company.
+      2. For each company assess all four conditions as true or false.
+      3. Write a concise analyst narrative covering: market trend, statistical
+         health, period-on-period changes, data quality, and final verdict.
 
-    Structure your response as:
-    1. Market Trend — one or two sentences on whether modelling followed the market.
-    2. Statistical Health — brief comment per company on range and direction labels.
-    3. Period-on-Period Changes — highlight any notable shifts.
-    4. Data Quality — comment on input_data_share.
-    5. Verdict — restate the RAG colour for each company with a one-line reason.
-
-    Be concise. Do not repeat raw numbers unless they are essential for clarity.
+    Apply the rules exactly as written. Do not invent new criteria.
+    Temperature is 0 — be consistent and precise.
 """)
-
-
-def _fmt_rag(rag: RAGAssessment) -> str:
-    lines = ["RAG STATUS (pre-computed):"]
-    for r in rag.results:
-        lines.append(f"  {r.company}: {r.color.value.upper()}")
-        lines.append(f"    Justification : {r.justification}")
-        lines.append(f"    C1 stat range : {'✓' if r.stat_range_condition.met else '✗'} {r.stat_range_condition.reason}")
-        lines.append(f"    C2 mkt trend  : {'✓' if r.market_trend_condition.met else '✗'} {r.market_trend_condition.reason}")
-        lines.append(f"    C3 rel change : {'✓' if r.relative_change_condition.met else '✗'} {r.relative_change_condition.reason}")
-        lines.append(f"    C4 data share : {'✓' if r.data_share_condition.met else '✗'} {r.data_share_condition.reason}")
-    return "\n".join(lines)
 
 
 def _fmt_stats(stats: StatisticalAssessment) -> str:
@@ -146,6 +208,8 @@ def _fmt_stats(stats: StatisticalAssessment) -> str:
             m = getattr(a, name)
             lines.append(
                 f"    {name:20s} value={m.value:>8.4f}  mean={m.mean:>8.4f}  "
+                f"1σ=[{m.range_1_lower:.4f},{m.range_1_upper:.4f}]  "
+                f"2σ=[{m.range_2_lower:.4f},{m.range_2_upper:.4f}]  "
                 f"range={m.range_category.value:<8}  dir={m.direction.value}"
             )
     return "\n".join(lines)
@@ -169,16 +233,17 @@ def _fmt_trend(trend: MarketTrendAssessment) -> str:
     for r in trend.results:
         lines.append(
             f"  {r.company}: modelling {r.modelling_change_pct:+.1f}%  "
-            f"→ verdict: {r.verdict.value.upper()}"
+            f"→ Rule 1 verdict: {r.verdict.value.upper()}"
         )
     return "\n".join(lines)
 
 
-def _build_prompt(state: AgentState) -> str:
+def _build_prompt(state: AgentState, rules: str) -> str:
     return "\n\n".join([
-        _fmt_rag(state.rag),
+        "## Acceptance Rules\n" + rules,
         _fmt_trend(state.trend),
         _fmt_stats(state.stats),
         _fmt_changes(state.changes),
-        "Please write the analyst narrative based solely on the pre-computed data above.",
+        "Apply the RAG rules above to assign a colour and conditions assessment "
+        "for each company, then write the analyst narrative.",
     ])
