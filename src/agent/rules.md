@@ -70,4 +70,169 @@ Evaluate **both** changes independently first:
 
 ---
 
-*Further rules will be appended below as they are defined.*
+## Rule 2 — Statistical Range Assessment
+
+**Purpose:** Evaluate each model quality metric for the current production period
+against the statistical baseline computed from the last **26 weeks** (configurable).
+Use the labels produced by `fetch_statistical_assessment(weeks=26)` from
+`src/data/stats.py`.
+
+### Inputs
+
+For each company, for each metric (`toys_sold`, `wrmsle`, `input_data_share`,
+`wpse`, `wpse_total`), the `StatisticalAssessment` provides:
+
+| Field | Description |
+|---|---|
+| `range_category` | `range_1` / `range_2` / `outside` |
+| `direction` | `positive` / `negative` / `stable` |
+| `mean`, `std_dev` | Baseline statistics from the last 26 weeks |
+| `range_1_lower/upper` | mean ± 1σ |
+| `range_2_lower/upper` | mean ± 2σ |
+
+### Classification Logic
+
+Apply the following assessment to each metric independently:
+
+| `range_category` | `direction` | Assessment |
+|---|---|---|
+| `range_1` | `stable` | **Normal** — value is typical |
+| `range_1` | `positive` or `negative` | **Normal** — within expected variation |
+| `range_2` | `positive` | **Elevated** — above typical range, monitor |
+| `range_2` | `negative` | **Suppressed** — below typical range, monitor |
+| `outside` | `positive` | **Anomaly high** — significantly above baseline, flag |
+| `outside` | `negative` | **Anomaly low** — significantly below baseline, flag |
+
+### Metric-specific Interpretation
+
+| Metric | High is... | Low is... |
+|---|---|---|
+| `toys_sold` | Expected near seasonal peaks | Unexpected outside troughs |
+| `wrmsle` | Worse (higher error) — flag if `outside`/`positive` | Better than usual |
+| `input_data_share` | Good | Flag if `range_2`/`negative` or `outside`/`negative` |
+| `wpse` | Over-prediction bias | Under-prediction bias |
+| `wpse_total` | Systematic over-prediction | Systematic under-prediction |
+
+### Acceptance Guidance
+
+| Outcome | Recommendation |
+|---|---|
+| All metrics `range_1` | Accept |
+| Any metric `range_2` | Accept with note |
+| Any metric `outside` on `wrmsle`, `wpse`, or `wpse_total` | **Do not accept automatically** — escalate |
+| `input_data_share` `outside`/`negative` | **Do not accept automatically** — data quality risk |
+
+---
+
+## Rule 3 — Period-on-Period Relative Change
+
+**Purpose:** Quantify how much each metric changed between the previous and current
+production period. Produces a `ChangeCategory` label per metric per company.
+
+### Inputs
+
+For each metric, use the values from `ModellingResult` in `ProductionData`
+(`src/data/db_fetcher.py`):
+
+| Input | Field |
+|---|---|
+| Current value | `prod_period_<metric>` |
+| Previous value | `previous_period_<metric>` |
+
+### Calculation
+
+```
+relative_change (%) = (current - previous) / |previous| × 100
+```
+
+### Change Categories (Pydantic Enum: `ChangeCategory`)
+
+| Label | Condition |
+|---|---|
+| `large_positive` | change > +50% |
+| `considerable_positive` | +30% < change ≤ +50% |
+| `medium_positive` | +15% < change ≤ +30% |
+| `small` | −15% ≤ change ≤ +15% |
+| `medium_negative` | −30% ≤ change < −15% |
+| `considerable_negative` | −50% ≤ change < −30% |
+| `large_negative` | change < −50% |
+
+### Structured Output
+
+The result is a `PeriodChangeAssessment` Pydantic model (defined in
+`src/data/change.py`) with one `MetricChange` per metric per company:
+
+```
+PeriodChangeAssessment
+  └── assessments: list[CompanyChange]
+        ├── company: str
+        ├── period: int
+        ├── toys_sold:        MetricChange
+        ├── wrmsle:           MetricChange
+        ├── input_data_share: MetricChange
+        ├── wpse:             MetricChange
+        └── wpse_total:       MetricChange
+
+MetricChange
+  ├── current_value:   float
+  ├── previous_value:  float
+  ├── relative_change: float   (percentage, rounded to 2 dp)
+  └── category:        ChangeCategory
+```
+
+### Acceptance Guidance
+
+| Outcome | Recommendation |
+|---|---|
+| All metrics `small` | Accept — stable run |
+| `toys_sold` `large_positive` or `large_negative` | Expected near seasonal peaks — cross-check Rule 1 |
+| `wrmsle` `large_positive` or `considerable_positive` | **Flag** — error deteriorated sharply |
+| `wpse` or `wpse_total` `large_positive` or `large_negative` | **Flag** — bias shifted significantly |
+| `input_data_share` any negative category | **Flag** — data availability dropped |
+
+---
+
+## Rule 4 — Rule Priority and Overall Verdict
+
+**Purpose:** Define how the verdicts from Rules 1–3 are combined into a single
+overall recommendation.
+
+### Priority Order
+
+```
+Rule 1  (highest priority — market trend alignment)
+   │
+   ├── if not_follows → overall verdict is REJECT regardless of Rules 2 and 3
+   │
+Rules 2 and 3  (equal weight, subordinate to Rule 1)
+   │
+   └── if any escalation flag from Rule 2 or Rule 3 → overall verdict is REVIEW
+```
+
+### Combination Logic
+
+| Rule 1 verdict | Rules 2 & 3 outcome | Overall verdict |
+|---|---|---|
+| `not_follows` | any | **REJECT** — do not accept, escalate immediately |
+| `follows` or `stable` | all clear | **ACCEPT** |
+| `follows` or `stable` | accept with note(s) | **ACCEPT WITH NOTES** |
+| `follows` or `stable` | any escalation flag | **REVIEW** — manual check required |
+
+### Definitions
+
+- **ACCEPT** — modelling results are consistent with expectations; no action needed
+- **ACCEPT WITH NOTES** — results are broadly acceptable but analyst should review flagged metrics
+- **REVIEW** — at least one metric is outside normal range or changed sharply; do not publish without manual sign-off
+- **REJECT** — modelling results contradict the market direction; results must not be accepted
+
+### Agent Output Requirements
+
+The agent must state:
+1. The Rule 1 verdict and the percentage changes that produced it
+2. The Rule 2 assessment for each metric (range category + direction label)
+3. The Rule 3 change category for each metric
+4. The overall verdict with a one-sentence justification
+
+---
+
+*End of rules.*
