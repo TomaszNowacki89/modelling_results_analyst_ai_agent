@@ -235,4 +235,109 @@ The agent must state:
 
 ---
 
+## RAG Status Rules
+
+**Purpose:** Combine the outputs of Rules 1–4 into a single traffic-light colour
+(`GREEN`, `YELLOW`, `SPECIAL_YELLOW`, `RED`) per company, per production period.
+The RAG system is implemented in `src/agent/rag.py`.
+
+---
+
+### The Four RAG Conditions
+
+Each condition is evaluated independently and marked **met** or **not met**.
+
+#### Condition 1 — Statistical Range
+
+**Met when** all model quality metrics (`wrmsle`, `input_data_share`, `wpse`,
+`wpse_total`) have `range_category = range_1` in the `StatisticalAssessment`.
+
+**Partially met (modified by Condition 4):** if any metric is in `range_2`,
+the condition is still considered met provided Condition 4 justifies the deviation
+(see below). Metrics at `outside` are never justified — Condition 1 is **not met**.
+
+#### Condition 2 — Market Trend Alignment
+
+**Met when** the Rule 1 verdict is `follows` or `stable`.
+**Not met when** the Rule 1 verdict is `not_follows`.
+
+#### Condition 3 — Relative Change Magnitude
+
+**Met when** no metric has a `ChangeCategory` of `large_positive` or `large_negative`
+in the `PeriodChangeAssessment`.
+
+**Exception (green override):** if Condition 3 is the *only* failing condition AND
+Conditions 1, 2, and 4 are all "very well met" (all metrics in `range_1` AND market
+verdict is `follows`), the overall colour is still **GREEN**.
+
+#### Condition 4 — Input Data Share Context
+
+Evaluates whether the level of `input_data_share` explains any `range_2` deviations
+seen in Condition 1.
+
+| `input_data_share` | Justifies |
+|---|---|
+| ≥ 0.75 | Metrics in `range_2` / `positive` side |
+| ≤ 0.35 | Metrics in `range_2` / `negative` side |
+| Between 0.35 and 0.75 | No `range_2` deviations justified |
+
+**Met when:**
+- There are no `range_2` deviations (Condition 1 is clean — Condition 4 is trivially met), OR
+- `input_data_share ≥ 0.75` and all `range_2` deviations are on the `positive` side, OR
+- `input_data_share ≤ 0.35` and all `range_2` deviations are on the `negative` side.
+
+**Not met when** `range_2` deviations exist but the data share level does not justify
+their direction.
+
+---
+
+### RAG Colour Assignment
+
+Let `N` = number of conditions not met (0–4).
+
+| Conditions not met | Pattern | Colour |
+|---|---|---|
+| 0 | — | **GREEN** |
+| 1 (Condition 3 only, others very well met) | green override | **GREEN** |
+| 1 (any other) | — | **GREEN** (with note) |
+| 2 | any | **YELLOW** |
+| 3 | Condition 2 is the one that IS met | **SPECIAL YELLOW** |
+| 3 | Condition 2 is among those NOT met | **RED** |
+| 4 | all failing | **RED** |
+
+### Colour Definitions
+
+| Colour | Meaning |
+|---|---|
+| **GREEN** | Results are within normal expectations; safe to accept |
+| **GREEN (with note)** | One minor condition unmet; acceptable but worth logging |
+| **YELLOW** | Two conditions unmet; analyst review recommended before acceptance |
+| **SPECIAL YELLOW** | Market trend is aligned but statistical quality and data are poor; do not reject outright but escalate for review — the market signal provides some confidence |
+| **RED** | Three or more conditions unmet including market trend; do not accept without full manual review |
+
+---
+
+### Structured Output (`src/agent/rag.py`)
+
+```
+RAGResult
+  ├── company:                   str
+  ├── prod_period:               int
+  ├── stat_range_condition:      ConditionStatus   # Condition 1
+  ├── market_trend_condition:    ConditionStatus   # Condition 2
+  ├── relative_change_condition: ConditionStatus   # Condition 3
+  ├── data_share_condition:      ConditionStatus   # Condition 4
+  ├── conditions_not_met:        int
+  ├── color:                     RAGColor
+  └── justification:             str
+
+ConditionStatus
+  ├── met:    bool
+  └── reason: str
+
+RAGColor (enum): green | yellow | special_yellow | red
+```
+
+---
+
 *End of rules.*
