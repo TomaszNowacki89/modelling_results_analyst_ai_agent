@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from data.change import ChangeCategory, PeriodChangeAssessment
 from data.stats import CompanyAssessment, Direction, RangeCategory, StatisticalAssessment
+from data.trend import MarketTrendAssessment
 
 # Thresholds for Condition 4 (input_data_share context)
 _DATA_SHARE_HIGH = 0.75
@@ -124,15 +125,13 @@ def _condition1_and_4(
     return c1, c4
 
 
-def _condition2(market_trend_verdict: str) -> ConditionStatus:
-    if market_trend_verdict in ("follows", "stable"):
-        return ConditionStatus(
-            met=True,
-            reason=f"Market trend verdict is '{market_trend_verdict}'.",
-        )
+def _condition2(verdict: str, modelling_change: float, market_change: float) -> ConditionStatus:
+    detail = f"modelling {modelling_change:+.1f}%, market {market_change:+.1f}%"
+    if verdict in ("follows", "stable"):
+        return ConditionStatus(met=True, reason=f"Market trend '{verdict}' ({detail}).")
     return ConditionStatus(
         met=False,
-        reason=f"Market trend verdict is '{market_trend_verdict}' — modelling contradicts market direction.",
+        reason=f"Market trend '{verdict}' — opposite directions ({detail}).",
     )
 
 
@@ -219,24 +218,28 @@ def _assign_color(
 def compute_rag(
     stats: StatisticalAssessment,
     changes: PeriodChangeAssessment,
-    market_trend_verdict: str,
+    trend: MarketTrendAssessment,
 ) -> RAGAssessment:
     """
     Combines StatisticalAssessment (Rule 2), PeriodChangeAssessment (Rule 3),
-    and the market trend verdict (Rule 1) into a RAG colour per company.
-
-    `market_trend_verdict` should be one of: 'follows', 'stable', 'not_follows'.
+    and MarketTrendAssessment (Rule 1) into a RAG colour per company.
     """
     results = []
 
     changes_by_company = {c.company: c for c in changes.assessments}
+    trend_by_company = {r.company: r for r in trend.results}
 
     for company_stats in stats.assessments:
         company = company_stats.company
         company_change = changes_by_company[company]
+        company_trend = trend_by_company[company]
 
         c1, c4 = _condition1_and_4(company_stats)
-        c2 = _condition2(market_trend_verdict)
+        c2 = _condition2(
+            company_trend.verdict.value,
+            company_trend.modelling_change_pct,
+            company_trend.market_change_pct,
+        )
         c3 = _condition3(company_change, c1.met, c2.met, c4.met)
 
         color, justification = _assign_color(c1, c2, c3, c4)
