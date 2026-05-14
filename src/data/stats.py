@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from data.db_fetcher import DB_PATH, _current_yyww, _offset_period
 
-_METRICS = ["toys_sold", "wrmsle", "wrmsle_baseline", "input_data_share", "wpse", "wpse_total"]
+_METRICS = ["toys_sold", "wrmsle", "input_data_share", "wpse", "wpse_total"]
 
 # wpse metrics hover near 0 so a percentage band collapses; use a fixed absolute threshold instead
 _ABS_THRESHOLD_METRICS = {"wpse", "wpse_total"}
@@ -44,7 +44,6 @@ class CompanyAssessment(BaseModel):
     period: int
     toys_sold: MetricAssessment
     wrmsle: MetricAssessment
-    wrmsle_baseline: MetricAssessment
     input_data_share: MetricAssessment
     wpse: MetricAssessment
     wpse_total: MetricAssessment
@@ -115,26 +114,23 @@ def fetch_statistical_assessment(
 
     placeholders = ",".join("?" * len(historical_periods))
     cur.execute(
-        f"""SELECT company_name, toys_sold, wrmsle, wrmsle_baseline,
-                   input_data_share, wpse, wpse_total
+        f"""SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
             FROM modelling_results
             WHERE period IN ({placeholders})
             ORDER BY company_name, period""",
         historical_periods,
     )
     hist_by_company: dict[str, dict[str, list[float]]] = {}
-    for company, toys_sold, wrmsle, wrmsle_bl, ids, wpse, wpse_total in cur.fetchall():
+    for company, toys_sold, wrmsle, ids, wpse, wpse_total in cur.fetchall():
         bucket = hist_by_company.setdefault(company, {m: [] for m in _METRICS})
         bucket["toys_sold"].append(float(toys_sold))
         bucket["wrmsle"].append(wrmsle)
-        bucket["wrmsle_baseline"].append(wrmsle_bl)
         bucket["input_data_share"].append(ids)
         bucket["wpse"].append(wpse)
         bucket["wpse_total"].append(wpse_total)
 
     cur.execute(
-        """SELECT company_name, toys_sold, wrmsle, wrmsle_baseline,
-                  input_data_share, wpse, wpse_total
+        """SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
            FROM modelling_results WHERE period = ?""",
         (prod_period,),
     )
@@ -142,10 +138,9 @@ def fetch_statistical_assessment(
         row[0]: {
             "toys_sold": float(row[1]),
             "wrmsle": row[2],
-            "wrmsle_baseline": row[3],
-            "input_data_share": row[4],
-            "wpse": row[5],
-            "wpse_total": row[6],
+            "input_data_share": row[3],
+            "wpse": row[4],
+            "wpse_total": row[5],
         }
         for row in cur.fetchall()
     }
