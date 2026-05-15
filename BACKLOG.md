@@ -1,0 +1,57 @@
+# Backlog — Prioritized
+
+## P0 — Security (do before anything else)
+1. Remove `.env` from git tracking, rotate the API key (it's in git history), add `.env` to `.gitignore`, create `.env.example` with placeholder values.
+
+---
+
+## P1 — Correctness & reliability
+2. Add `None`-guard on `completion.choices[0].message.parsed` in `agent.py` — the LLM can return a refusal and crash the agent.
+3. Add retry/backoff around the OpenAI call (transient failures, rate limits).
+4. Add a `KeyError` guard in `compute_rag()` — if `changes_by_company` or `trend_by_company` is missing a company the agent crashes silently.
+5. Fix `Leaderboard.total_sessions` semantics — it currently counts `rag_audit` rows (company-period pairs), not sessions; L4 uses distinct `prod_period` — pick one definition and apply it consistently.
+
+---
+
+## P2 — Tests
+6. Unit tests for `rag.py` — cover all colour paths: 0/1/2/3/4 conditions not met, green override, special_yellow vs red (most critical logic in the project).
+7. Unit tests for `_offset_period()` in `db_fetcher.py` — year-boundary wrapping is subtle and currently untested.
+8. Unit tests for `compute_rag()` end-to-end with fixture `StatisticalAssessment` / `PeriodChangeAssessment` objects.
+9. Unit tests for `_build_colour_distribution()` and `_build_agreement()` in `leaderboard.py`.
+
+---
+
+## P3 — Dependencies & tooling
+10. Rewrite `requirements.txt` as a hand-curated minimal set: `openai`, `pydantic`, `python-dotenv` (runtime) + `black`, `isort`, `flake8`, `mypy`, `pytest` (dev). Split into `requirements.txt` / `requirements-dev.txt`.
+11. Fix UTF-16 encoding of `requirements.txt` — it will break `pip install -r` on most systems.
+12. Add GitHub Actions CI workflow: lint (`black --check`, `isort --check`, `flake8`) + `pytest` on every PR.
+13. Standardise env var name from `OPEN_AI_API_KEY` → `OPENAI_API_KEY` (the SDK's own default).
+
+---
+
+## P4 — README & docs
+14. Rewrite `README.md` — architecture diagram, setup steps (`make init` + `.env`), how to run the agent, `--review` and `--leaderboard` flags, explanation of the RAG logic and leaderboard levels.
+15. Update `README.md` to use the new repo name (`modelling_results_interpreter_ai_agent`).
+
+---
+
+## P5 — Code quality
+16. Wrap all SQLite connections in context managers (`with sqlite3.connect(...) as conn:`) to prevent leaks on exceptions.
+17. Move `_ensure_table()` call out of `log_human_review()` hot path — call it once at module import or first use.
+18. Extract model name, stat weeks, and temperature into a single `config.py` or top-level constants file — currently split across `agent.py` and `session_store.py`.
+19. Resolve the circular import workaround in `rag.py` (late `from data.change import CompanyChange`) — restructure into a shared `models.py` if needed.
+
+---
+
+## P6 — Loop closure (core MLOps capability)
+20. Feed human overrides back into the agent as few-shot examples in the system prompt — the most direct way to make the "learns over time" goal real.
+21. Add runtime agreement-rate alerting: if LLM/Python agreement drops below a configurable threshold across the last N runs, log a warning or flag the session.
+22. Add a scheduler entry point (e.g. a `run_scheduled.py` or cron example) so the agent can be triggered weekly rather than only from the CLI.
+
+---
+
+## P7 — Nice to have
+23. Add `mypy` type-checking to pre-commit and CI (types are mostly present already — would catch issues with `None`/`Optional` quickly).
+24. Upgrade `.pre-commit-config.yaml` hooks from `v3.2.0` (2021) to current versions.
+25. Add a `--period` CLI flag to `main.py` to allow backfilling a specific YYWW period instead of always using current week.
+26. Add a `--dry-run` flag that runs observe + think but skips DB writes — useful for testing without polluting logs.
