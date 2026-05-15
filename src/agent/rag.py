@@ -231,6 +231,12 @@ def compute_rag(
 
     for company_stats in stats.assessments:
         company = company_stats.company
+        if company not in changes_by_company or company not in trend_by_company:
+            missing = "changes" if company not in changes_by_company else "trend"
+            raise KeyError(
+                f"Company '{company}' found in stats but missing from {missing} data — "
+                "check that all three data sources cover the same companies."
+            )
         company_change = changes_by_company[company]
         company_trend = trend_by_company[company]
 

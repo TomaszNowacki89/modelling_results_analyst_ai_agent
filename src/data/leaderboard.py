@@ -318,7 +318,7 @@ def fetch_leaderboard(
 
     return Leaderboard(
         generated_at        = datetime.now(timezone.utc).isoformat(),
-        total_sessions      = len(audit),
+        total_sessions      = len(set(r["prod_period"] for r in audit)),
         colour_distribution = _build_colour_distribution(audit),
         agreement           = _build_agreement(audit, human),
         by_colour           = [
