@@ -30,8 +30,8 @@
 ---
 
 ## P4 — README & docs
-14. Rewrite `README.md` — architecture diagram, setup steps (`make init` + `.env`), how to run the agent, `--review` and `--leaderboard` flags, explanation of the RAG logic and leaderboard levels.
-15. Update `README.md` to use the new repo name (`modelling_results_interpreter_ai_agent`).
+14. ~~Rewrite `README.md` — architecture diagram, setup steps (`make init` + `.env`), how to run the agent, `--review` and `--leaderboard` flags, explanation of the RAG logic and leaderboard levels.~~ ✅ **Done**
+15. ~~Update `README.md` to use the new repo name (`modelling_results_interpreter_ai_agent`).~~ ✅ **Done** — also added `docs/architecture.md` and `docs/modules.md`.
 
 ---
 
