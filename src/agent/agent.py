@@ -77,7 +77,7 @@ class ModellingAgent:
     """
 
     def __init__(self) -> None:
-        self._client = OpenAI(api_key=os.environ["OPEN_AI_API_KEY"])
+        self._client = OpenAI(api_key=os.environ["OPEN_AI_API_KEY"], max_retries=3)
         self._rules  = _RULES_PATH.read_text(encoding="utf-8")
         self._store  = SessionStore()
 
@@ -142,8 +142,13 @@ class ModellingAgent:
             temperature     = 0,
         )
 
-        duration_ms  = int((time.monotonic() - t) * 1000)
-        decision     = completion.choices[0].message.parsed
+        duration_ms = int((time.monotonic() - t) * 1000)
+        decision    = completion.choices[0].message.parsed
+        if decision is None:
+            raise RuntimeError(
+                "LLM returned a refusal or malformed structured output — "
+                f"finish_reason={completion.choices[0].finish_reason!r}"
+            )
         usage        = completion.usage
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 

@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 
+# secrets
+.env
+
 # ignore csv files
 *.csv
 

@@ -1,15 +1,15 @@
 # Backlog — Prioritized
 
 ## P0 — Security (do before anything else)
-1. Remove `.env` from git tracking, rotate the API key (it's in git history), add `.env` to `.gitignore`, create `.env.example` with placeholder values.
+1. ~~Remove `.env` from git tracking, rotate the API key (it's in git history), add `.env` to `.gitignore`, create `.env.example` with placeholder values.~~ ✅ **Done** — `.env` untracked, `.gitignore` updated, `.env.example` added. **Note: rotate the API key manually if a real key was ever committed.**
 
 ---
 
 ## P1 — Correctness & reliability
-2. Add `None`-guard on `completion.choices[0].message.parsed` in `agent.py` — the LLM can return a refusal and crash the agent.
-3. Add retry/backoff around the OpenAI call (transient failures, rate limits).
-4. Add a `KeyError` guard in `compute_rag()` — if `changes_by_company` or `trend_by_company` is missing a company the agent crashes silently.
-5. Fix `Leaderboard.total_sessions` semantics — it currently counts `rag_audit` rows (company-period pairs), not sessions; L4 uses distinct `prod_period` — pick one definition and apply it consistently.
+2. ~~Add `None`-guard on `completion.choices[0].message.parsed` in `agent.py` — the LLM can return a refusal and crash the agent.~~ ✅ **Done**
+3. ~~Add retry/backoff around the OpenAI call (transient failures, rate limits).~~ ✅ **Done** — `max_retries=3` on the OpenAI client (SDK handles exponential backoff).
+4. ~~Add a `KeyError` guard in `compute_rag()` — if `changes_by_company` or `trend_by_company` is missing a company the agent crashes silently.~~ ✅ **Done** — raises a descriptive `KeyError` with the missing source name.
+5. ~~Fix `Leaderboard.total_sessions` semantics — it currently counts `rag_audit` rows (company-period pairs), not sessions; L4 uses distinct `prod_period` — pick one definition and apply it consistently.~~ ✅ **Done** — now counts distinct `prod_period` values throughout.
 
 ---
 
