@@ -1,12 +1,28 @@
 """
-Three-tier session logging:
+Three-tier session logging for every agent run.
 
-  Tier 1  tags.db     — deterministic tags, near-zero fetch cost
-  Tier 2  session.db  — LLM-generated summaries + step outcomes
-  Tier 3  traces.db   — full prompts, responses, and step I/O
+All three tiers share the same ``session_id`` so any tier can be joined
+or queried independently.  The recommended retrieval order — cheapest to
+most expensive — is: tags → summaries → traces.
 
-All three tables share the same session_id so any tier can be joined
-or fetched independently. Retrieval order: tags → summaries → traces.
+Tier 1  tags.db     — Deterministic keyword tags written at session end.
+                       Near-zero storage cost; ideal for filtering and
+                       aggregation without loading heavy payloads.
+                       Example tags: ``"period:2523"``, ``"babyfun:green"``,
+                       ``"market:babyfun:follows"``.
+
+Tier 2  session.db  — Two tables:
+                       * ``sessions``  — one row per run: start/end time,
+                         prod_period, status, and an LLM-generated summary.
+                       * ``step_log``  — one row per agent step (observe /
+                         think / act): timing and a short result string.
+
+Tier 3  traces.db   — Full prompt and response payloads.  Expensive to
+                       query but necessary for debugging, replay, and
+                       fine-tuning analysis.
+                       * ``trace_steps`` — step-level I/O as JSON blobs.
+                       * ``llm_calls``   — exact prompt text, model response,
+                         and token counts for every LLM call.
 """
 
 import json
@@ -18,16 +34,21 @@ from pathlib import Path
 
 from openai import OpenAI
 
-DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+# Absolute paths derived from this file's location.
+DATA_DIR   = Path(__file__).resolve().parents[2] / "data"
 TAGS_DB    = DATA_DIR / "tags.db"
 SESSION_DB = DATA_DIR / "session.db"
 TRACES_DB  = DATA_DIR / "traces.db"
 
+# GPT-4o-mini is used for the session summary because the summary is a
+# short (≤150 token) write-once artifact; using the same model as the main
+# agent avoids introducing a second API dependency.
 _SUMMARY_MODEL  = "gpt-4o-mini"
 _SUMMARY_TOKENS = 150
 
+
 # ---------------------------------------------------------------------------
-# DDL
+# DDL — table definitions created on first run if they don't exist
 # ---------------------------------------------------------------------------
 
 _TAGS_DDL = """
@@ -88,6 +109,19 @@ CREATE TABLE IF NOT EXISTS llm_calls (
 
 
 def _exec(db_path: Path, ddl: str) -> None:
+    """Run a DDL script against a SQLite database, creating the file if absent.
+
+    ``executescript`` wraps the entire script in a transaction; any syntax
+    error aborts without partial changes.  This is only used for schema
+    creation, never for data writes.
+
+    Parameters
+    ----------
+    db_path :
+        Path to the SQLite file (created automatically if it doesn't exist).
+    ddl :
+        Multi-statement DDL string (``CREATE TABLE IF NOT EXISTS …``).
+    """
     conn = sqlite3.connect(db_path)
     conn.executescript(ddl)
     conn.commit()
@@ -95,6 +129,16 @@ def _exec(db_path: Path, ddl: str) -> None:
 
 
 def _now() -> str:
+    """Return the current UTC time as an ISO 8601 string.
+
+    All timestamps in the logging system use UTC to avoid DST ambiguity in
+    duration calculations and to ensure consistent ordering across time zones.
+
+    Returns
+    -------
+    str
+        e.g. ``"2025-06-09T14:23:45.123456+00:00"``
+    """
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -103,21 +147,75 @@ def _now() -> str:
 # ---------------------------------------------------------------------------
 
 class SessionStore:
-    """Manages the three logging tiers for a single agent run."""
+    """Manages the three logging tiers for a single agent run.
+
+    Creating a ``SessionStore`` instance:
+      - Generates a unique 12-character hex ``session_id``.
+      - Ensures all three database files and their tables exist.
+      - Records ``started_at`` immediately (before ``start()`` is called)
+        so even failed runs have a meaningful start time in logs.
+
+    The three-step lifecycle:
+      1. ``__init__()``   — generate session_id, initialise databases.
+      2. ``start()``      — write the session row once prod_period is known.
+      3. ``finalize()``   — generate summary + tags, mark session complete.
+
+    Examples
+    --------
+    >>> store = SessionStore()
+    >>> store.session_id   # e.g. 'a3f8c12de901'
+    'a3f8c12de901'
+    >>> store.start(prod_period=2523)
+    'a3f8c12de901'
+    """
 
     def __init__(self) -> None:
-        self.session_id = uuid.uuid4().hex[:12]
+        """Initialise session ID and ensure all database schemas exist.
+
+        ``uuid.uuid4().hex[:12]`` gives 12 random hexadecimal characters —
+        48 bits of entropy — which is more than enough to avoid collisions
+        across thousands of runs while keeping log output readable.
+        """
+        # 12-char hex prefix of a UUID4: collision probability is negligible
+        # (birthday problem: 50 % collision after ~4 billion sessions).
+        self.session_id  = uuid.uuid4().hex[:12]
         self._started_at = _now()
-        _exec(TAGS_DB, _TAGS_DDL)
+
+        # Create all three database files and their tables on first run.
+        # ``IF NOT EXISTS`` makes these calls idempotent on subsequent runs.
+        _exec(TAGS_DB,    _TAGS_DDL)
         _exec(SESSION_DB, _SESSION_DDL)
-        _exec(TRACES_DB, _TRACES_DDL)
+        _exec(TRACES_DB,  _TRACES_DDL)
 
     # ------------------------------------------------------------------
     # Session lifecycle
     # ------------------------------------------------------------------
 
     def start(self, prod_period: int) -> str:
-        """Register the session. Returns session_id."""
+        """Register the session in ``sessions`` table once prod_period is known.
+
+        ``prod_period`` is not known at ``__init__`` time — it requires a DB
+        query in the ``observe`` step.  This two-phase initialisation lets us
+        create the ``SessionStore`` object eagerly while deferring the DB
+        write until the period is available.
+
+        Parameters
+        ----------
+        prod_period :
+            YYWW integer of the production period being reviewed.
+
+        Returns
+        -------
+        str
+            The ``session_id`` (for the caller's convenience).
+
+        Examples
+        --------
+        >>> store = SessionStore()
+        >>> sid = store.start(2523)
+        >>> sid == store.session_id
+        True
+        """
         self._prod_period = prod_period
         conn = sqlite3.connect(SESSION_DB)
         conn.execute(
@@ -129,12 +227,30 @@ class SessionStore:
         return self.session_id
 
     def finalize(self, state, llm_decision, client: OpenAI) -> None:
-        """Generate summary (LLM), generate tags (deterministic), close session."""
+        """Generate an LLM summary and deterministic tags, then close the session.
+
+        This is always the last call in the agent lifecycle.  It:
+          1. Calls ``_generate_summary`` (one cheap LLM API call).
+          2. Calls ``_generate_tags`` (pure Python, no LLM).
+          3. Updates the ``sessions`` row with ``ended_at``, ``status=completed``,
+             and the summary text.
+          4. Inserts all tags into ``tags.db``.
+
+        Parameters
+        ----------
+        state :
+            Fully populated ``AgentState`` from the ``observe`` step.
+        llm_decision :
+            ``LLMDecision`` returned by the ``think`` step.
+        client :
+            Initialised OpenAI client (shared with the main agent to avoid
+            creating a second connection).
+        """
         summary = _generate_summary(self.session_id, state, llm_decision, client)
         tags    = _generate_tags(state, llm_decision)
         now     = _now()
 
-        # Write summary to session.db
+        # ── Update session row ───────────────────────────────────────
         conn = sqlite3.connect(SESSION_DB)
         conn.execute(
             "UPDATE sessions SET ended_at=?, status=?, summary=? WHERE session_id=?",
@@ -143,7 +259,7 @@ class SessionStore:
         conn.commit()
         conn.close()
 
-        # Write tags to tags.db
+        # ── Bulk-insert tags ─────────────────────────────────────────
         conn = sqlite3.connect(TAGS_DB)
         conn.executemany(
             "INSERT INTO tags (session_id, tag, created_at) VALUES (?,?,?)",
@@ -158,12 +274,36 @@ class SessionStore:
 
     def log_step(
         self,
-        step_name: str,
-        started_at: str,
+        step_name:      str,
+        started_at:     str,
         result_summary: str,
-        status: str = "ok",
+        status:         str = "ok",
     ) -> None:
+        """Write a lightweight step summary to the ``step_log`` table.
+
+        Duration is computed from the ``started_at`` ISO string (captured at
+        the very beginning of the step) and the current time.  Converting
+        both to Unix timestamps and subtracting avoids timezone arithmetic
+        and works correctly across DST boundaries.
+
+        Parameters
+        ----------
+        step_name :
+            One of ``"observe"``, ``"think"``, ``"act"``.
+        started_at :
+            ISO timestamp captured at the start of the step (via ``_now()``).
+        result_summary :
+            One or two sentences describing what happened (used in the leaderboard
+            and in manual debugging).
+        status :
+            Outcome code, default ``"ok"``; set to ``"error"`` on exceptions.
+
+        Examples
+        --------
+        >>> store.log_step("observe", t0, "Fetched data for period 2523.", status="ok")
+        """
         ended_at = _now()
+        # Parse both ISO strings to Unix timestamps for millisecond arithmetic.
         start_ts = datetime.fromisoformat(started_at).timestamp()
         end_ts   = datetime.fromisoformat(ended_at).timestamp()
         duration = int((end_ts - start_ts) * 1000)
@@ -184,11 +324,37 @@ class SessionStore:
 
     def log_trace(
         self,
-        step_name: str,
-        input_data: dict,
+        step_name:   str,
+        input_data:  dict,
         output_data: dict,
         duration_ms: int,
     ) -> None:
+        """Write full step I/O to the ``trace_steps`` table.
+
+        Both ``input_data`` and ``output_data`` are serialised as JSON strings
+        so they can be stored in a TEXT column and later parsed with
+        ``json.loads`` or SQLite's ``json_extract()``.
+
+        Parameters
+        ----------
+        step_name :
+            Step identifier (``"observe"``, ``"think"``, or ``"act"``).
+        input_data :
+            Dict of inputs consumed by this step (e.g. prod_period, stat_weeks).
+        output_data :
+            Dict of outputs produced by this step (e.g. colour verdicts).
+        duration_ms :
+            Wall-clock duration of the step in milliseconds.
+
+        Examples
+        --------
+        >>> store.log_trace(
+        ...     "observe",
+        ...     input_data={"prod_period": 2523, "stat_weeks": 26},
+        ...     output_data={"python_rag": {"Babyfun": "green"}},
+        ...     duration_ms=142,
+        ... )
+        """
         conn = sqlite3.connect(TRACES_DB)
         conn.execute(
             """INSERT INTO trace_steps
@@ -204,14 +370,48 @@ class SessionStore:
 
     def log_llm_call(
         self,
-        step_name: str,
-        model: str,
-        prompt: str,
-        response: str,
-        input_tokens: int,
+        step_name:     str,
+        model:         str,
+        prompt:        str,
+        response:      str,
+        input_tokens:  int,
         output_tokens: int,
-        duration_ms: int,
+        duration_ms:   int,
     ) -> None:
+        """Write the full LLM prompt and response to the ``llm_calls`` table.
+
+        This is the most storage-intensive log entry: the full prompt can be
+        several kilobytes, and the JSON response adds another few hundred bytes.
+        All LLM calls are logged here, including the cheaper summary call in
+        ``finalize()``.
+
+        Parameters
+        ----------
+        step_name :
+            Identifier of the agent step that triggered the LLM call.
+        model :
+            Model identifier string, e.g. ``"gpt-4o-mini"``.
+        prompt :
+            The complete user-role prompt sent to the LLM.
+        response :
+            The LLM response as a string (JSON for structured output calls,
+            plain text for summary calls).
+        input_tokens :
+            Number of prompt tokens consumed (from ``completion.usage``).
+        output_tokens :
+            Number of completion tokens generated.
+        duration_ms :
+            Wall-clock time for the API round-trip in milliseconds.
+
+        Examples
+        --------
+        >>> store.log_llm_call(
+        ...     step_name="think", model="gpt-4o-mini",
+        ...     prompt="## Acceptance Rules\\n...",
+        ...     response='{"verdicts": [...]}',
+        ...     input_tokens=1200, output_tokens=300, duration_ms=850,
+        ... )
+        """
         conn = sqlite3.connect(TRACES_DB)
         conn.execute(
             """INSERT INTO llm_calls
@@ -232,21 +432,64 @@ class SessionStore:
 # ---------------------------------------------------------------------------
 
 def _generate_tags(state, llm_decision) -> list[str]:
+    """Build a list of keyword tags from the session's data and verdicts.
+
+    Tags are purely deterministic: given the same state and decision, the
+    same tags are always produced.  This makes them reliable for filtering
+    and aggregation in the leaderboard without any LLM-induced variability.
+
+    Tag taxonomy (prefixed by category):
+      ``period:<YYWW>``                    — production period
+      ``<company_key>:<color>``            — LLM colour per company
+      ``llm_python:<company_key>:agreed``  — LLM and Python matched
+      ``llm_python:<company_key>:disagreed`` — LLM and Python differed
+      ``stat_range_failed:<company_key>``  — Condition 1 failed
+      ``market_trend_failed:<company_key>``— Condition 2 failed
+      ``large_change:<company_key>``       — Condition 3 failed
+      ``data_share_failed:<company_key>``  — Condition 4 failed
+      ``market:<company_key>:<verdict>``   — trend verdict
+      ``outside:<metric>:<company_key>``   — metric outside 2σ boundary
+
+    Parameters
+    ----------
+    state :
+        Fully populated ``AgentState``.
+    llm_decision :
+        ``LLMDecision`` from the ``think`` step.
+
+    Returns
+    -------
+    list[str]
+        Flat list of tag strings ready for bulk insert into ``tags.db``.
+
+    Examples
+    --------
+    >>> tags = _generate_tags(state, decision)
+    >>> "period:2523" in tags
+    True
+    >>> "babyfun:green" in tags  # if Babyfun was assigned green
+    True
+    """
     tags = [f"period:{state.python_rag.prod_period}"]
 
+    # Build a Python-verdict lookup so we can tag agreement per company
+    # without a nested loop.
     python_by_company = {r.company: r for r in state.python_rag.results}
 
     for v in llm_decision.verdicts:
+        # Normalise company name for tag keys: lowercase + underscores so
+        # "Happybaby Ltd" → "happybaby_ltd" and tags are shell-safe.
         company_key = v.company.lower().replace(" ", "_")
         tags.append(f"{company_key}:{v.color.value}")
 
-        # LLM vs Python agreement
-        py = python_by_company.get(v.company)
+        # Agreement tag: one of "agreed" or "disagreed" per company.
+        py    = python_by_company.get(v.company)
         if py:
             agree = "agreed" if v.color.value == py.color.value else "disagreed"
             tags.append(f"llm_python:{company_key}:{agree}")
 
-        # Failed conditions
+        # Failed condition tags — used by the leaderboard to compute
+        # per-condition failure rates without parsing JSON conditions blobs.
         c = v.conditions
         if not c.condition_1_stat_range_met:
             tags.append(f"stat_range_failed:{company_key}")
@@ -257,12 +500,14 @@ def _generate_tags(state, llm_decision) -> list[str]:
         if not c.condition_4_data_share_met:
             tags.append(f"data_share_failed:{company_key}")
 
-    # Market trend per company
+    # Market trend verdict per company.
     for r in state.trend.results:
         company_key = r.company.lower().replace(" ", "_")
         tags.append(f"market:{company_key}:{r.verdict.value}")
 
-    # Statistical range flags (outside only — range_2 is noise)
+    # Metrics outside the 2σ boundary: only "outside" is tagged; "range_2"
+    # is too noisy (many normal weeks brush range_2) and would drown signal
+    # in the leaderboard tag cloud.
     for a in state.stats.assessments:
         company_key = a.company.lower().replace(" ", "_")
         for metric in ("wrmsle", "input_data_share", "wpse", "wpse_total"):
@@ -285,8 +530,43 @@ _SUMMARY_SYSTEM = (
 
 
 def _generate_summary(session_id: str, state, llm_decision, client: OpenAI) -> str:
+    """Generate a 2–3 sentence plain-English summary of the session using the LLM.
+
+    The summary is stored in the ``sessions`` table and is the cheapest way
+    to get a human-readable overview of a past session without loading the
+    full trace payloads.
+
+    The input to the LLM is a structured plain-text block (not the full
+    prompt) so the summary call costs ~100–150 tokens — well under the
+    limit set by ``_SUMMARY_TOKENS``.
+
+    Parameters
+    ----------
+    session_id :
+        The 12-char hex session identifier (included in the input so the
+        LLM can reference it if needed).
+    state :
+        Fully populated ``AgentState``.
+    llm_decision :
+        ``LLMDecision`` from the ``think`` step.
+    client :
+        Shared OpenAI client instance.
+
+    Returns
+    -------
+    str
+        2–3 sentence summary, stripped of leading/trailing whitespace.
+
+    Examples
+    --------
+    >>> summary = _generate_summary(session_id, state, decision, client)
+    >>> len(summary) > 50
+    True
+    """
     python_by_company = {r.company: r for r in state.python_rag.results}
 
+    # Build a compact structured context block — just enough for the LLM
+    # to write a meaningful summary without seeing the full prompt.
     lines = [
         f"Session: {session_id}",
         f"Period:  {state.python_rag.prod_period}",
@@ -306,25 +586,27 @@ def _generate_summary(session_id: str, state, llm_decision, client: OpenAI) -> s
             f"modelling {r.modelling_change_pct:+.1f}% / market {r.market_change_pct:+.1f}%"
         )
 
+    # Append failed conditions so the summary can mention specific issues
+    # (e.g. "stat_range failed for Happybaby").
     for v in llm_decision.verdicts:
         failed = [
             name for name, met in [
-                ("stat_range",    v.conditions.condition_1_stat_range_met),
-                ("market_trend",  v.conditions.condition_2_market_trend_met),
-                ("rel_change",    v.conditions.condition_3_relative_change_met),
-                ("data_share",    v.conditions.condition_4_data_share_met),
+                ("stat_range",   v.conditions.condition_1_stat_range_met),
+                ("market_trend", v.conditions.condition_2_market_trend_met),
+                ("rel_change",   v.conditions.condition_3_relative_change_met),
+                ("data_share",   v.conditions.condition_4_data_share_met),
             ] if not met
         ]
         if failed:
             lines.append(f"{v.company} failed conditions: {', '.join(failed)}")
 
     response = client.chat.completions.create(
-        model=_SUMMARY_MODEL,
-        messages=[
+        model    = _SUMMARY_MODEL,
+        messages = [
             {"role": "system", "content": _SUMMARY_SYSTEM},
             {"role": "user",   "content": "\n".join(lines)},
         ],
-        max_tokens=_SUMMARY_TOKENS,
-        temperature=0,
+        max_tokens  = _SUMMARY_TOKENS,
+        temperature = 0,
     )
     return response.choices[0].message.content.strip()

@@ -1,3 +1,35 @@
+"""
+Core Observe → Think → Act agent for weekly modelling results review.
+
+Architecture
+------------
+The agent follows the classic ReAct loop, but with all computation
+pre-done in Python before the LLM is ever called:
+
+  1. **Observe** — Pure Python: fetch DB data, compute stats, changes,
+     market trend, and a deterministic Python RAG verdict.
+  2. **Think**   — LLM (GPT-4o-mini): receives all pre-computed metrics
+     plus the ``rules.md`` document; returns a structured JSON verdict.
+  3. **Act**     — Display results, write audit log, finalize session.
+
+Separation of concerns: the Python RAG (``rag.py``) is a *silent
+cross-check*, not the primary decision-maker.  The LLM verdict is what
+gets displayed and logged; the Python verdict appears alongside it so
+analysts can spot systematic LLM drift over time.
+
+Three-tier logging (managed by ``SessionStore``):
+  Tier 1  tags.db    — deterministic keyword tags, O(1) lookup
+  Tier 2  session.db — LLM-written one-paragraph summary per session
+  Tier 3  traces.db  — full prompt / response payloads for debugging
+
+LLM structured output
+---------------------
+``client.beta.chat.completions.parse`` is the OpenAI Structured Outputs
+API: the SDK automatically validates the JSON response against the
+``LLMDecision`` Pydantic schema and sets ``parsed`` on the choice
+object.  ``temperature=0`` makes results deterministic for a given input.
+"""
+
 import os
 import textwrap
 import time
@@ -15,10 +47,20 @@ from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
 
+# GPT-4o-mini: cheap, fast, and accurate enough for structured RAG decisions.
 _MODEL      = "gpt-4o-mini"
+
+# Path to the business rules document that the LLM reads every run.
+# Storing rules in Markdown (rather than hard-coding in the prompt) makes
+# them editable by non-engineers without touching Python source.
 _RULES_PATH = Path(__file__).parent / "rules.md"
+
+# Number of historical weeks used to build the statistical baseline.
+# 26 weeks = one full half-year, capturing both seasonal peaks (Children's
+# Day in week 22, Christmas in week 51).
 _STAT_WEEKS = 26
 
+# Display symbols for each RAG colour used when printing to the terminal.
 _RAG_SYMBOL = {
     RAGColor.green:          "🟢 GREEN",
     RAGColor.yellow:         "🟡 YELLOW",
@@ -32,6 +74,27 @@ _RAG_SYMBOL = {
 # ------------------------------------------------------------------
 
 class LLMConditions(BaseModel):
+    """Boolean flags for each of the four RAG conditions, as assessed by the LLM.
+
+    The LLM must evaluate every condition even if it doesn't change the
+    final colour; this forces it to reason through each rule explicitly
+    rather than pattern-matching to an output label.
+
+    Attributes
+    ----------
+    condition_1_stat_range_met :
+        True if all quality metrics fall within the 2-sigma statistical range
+        (possibly justified by Condition 4 data share context).
+    condition_2_market_trend_met :
+        True if the model's week-on-week direction matches the UK market
+        direction (or both sides are in a "stable" band ≤ 5 %).
+    condition_3_relative_change_met :
+        True if no metric has a >50 % week-on-week relative change
+        (with a green-override exception when all other conditions are met).
+    condition_4_data_share_met :
+        True if the input_data_share value provides valid context for any
+        range_2 deviations found in Condition 1.
+    """
     condition_1_stat_range_met:       bool
     condition_2_market_trend_met:     bool
     condition_3_relative_change_met:  bool
@@ -39,6 +102,19 @@ class LLMConditions(BaseModel):
 
 
 class LLMCompanyVerdict(BaseModel):
+    """Full RAG verdict for one company, produced by the LLM.
+
+    Attributes
+    ----------
+    company :
+        Company name exactly as it appears in the database.
+    conditions :
+        Condition-by-condition boolean breakdown.
+    color :
+        Final RAG colour assigned by the LLM.
+    justification :
+        One-sentence plain-English explanation of the colour decision.
+    """
     company:      str
     conditions:   LLMConditions
     color:        RAGColor
@@ -46,6 +122,17 @@ class LLMCompanyVerdict(BaseModel):
 
 
 class LLMDecision(BaseModel):
+    """Top-level structured output returned by the LLM for one run.
+
+    Attributes
+    ----------
+    verdicts :
+        One ``LLMCompanyVerdict`` per company in the production data.
+    narrative :
+        Multi-sentence analyst narrative covering market trend, statistical
+        health, period-on-period changes, data quality, and final verdict.
+        Written for a non-technical business audience.
+    """
     verdicts:  list[LLMCompanyVerdict]
     narrative: str
 
@@ -56,6 +143,28 @@ class LLMDecision(BaseModel):
 
 @dataclass
 class AgentState:
+    """Carries all data between the three agent phases (observe / think / act).
+
+    Using a dataclass (rather than passing individual arguments) means we
+    can add new pre-computed fields without changing method signatures, and
+    the ``think`` step can read anything ``observe`` computed without
+    coupling them tightly.
+
+    Attributes
+    ----------
+    data :
+        Raw production data fetched from simulation.db.
+    stats :
+        Statistical baseline and range categorisation per company.
+    changes :
+        Period-on-period relative % change per metric per company.
+    trend :
+        UK market trend verdict per company (Rule 1).
+    python_rag :
+        Deterministic Python RAG colours — the silent cross-check.
+    llm_decision :
+        Populated by ``think()``; ``None`` until then.
+    """
     data:        ProductionData
     stats:       StatisticalAssessment
     changes:     PeriodChangeAssessment
@@ -71,14 +180,45 @@ class AgentState:
 class ModellingAgent:
     """Observe → Think → Act agent for weekly modelling results review.
 
-    The LLM reads all pre-computed metrics + rules.md and assigns the RAG
-    colour. Python rag.py runs as a silent cross-check. Every run is logged
-    across three tiers: tags.db → session.db → traces.db.
+    The LLM reads all pre-computed metrics plus ``rules.md`` and assigns
+    the RAG colour.  Python ``rag.py`` runs as a silent cross-check.
+    Every run is logged across three tiers: tags.db → session.db → traces.db.
+
+    Examples
+    --------
+    Standard run (called by ``main.py``):
+        >>> agent = ModellingAgent()
+        >>> decision = agent.run()
+        >>> # decision.verdicts is a list of LLMCompanyVerdict objects
+        >>> decision.verdicts[0].color  # e.g. RAGColor.green
+
+    Running phases individually (useful for testing):
+        >>> agent = ModellingAgent()
+        >>> state = agent.observe()
+        >>> state.llm_decision = agent.think(state)
+        >>> agent.act(state)
     """
 
     def __init__(self) -> None:
+        """Initialise the OpenAI client, load rules, and create a new session store.
+
+        ``max_retries=3`` in the OpenAI client means transient HTTP errors
+        (rate-limit 429, network timeouts) are retried automatically with
+        exponential back-off before raising an exception.
+
+        Raises
+        ------
+        KeyError
+            If the ``OPEN_AI_API_KEY`` environment variable is not set.
+        """
         self._client = OpenAI(api_key=os.environ["OPEN_AI_API_KEY"], max_retries=3)
+
+        # Read the entire rules document into memory once at startup so
+        # every call to think() uses the same snapshot for the session.
         self._rules  = _RULES_PATH.read_text(encoding="utf-8")
+
+        # SessionStore sets up all three SQLite databases (creating tables
+        # if they don't exist) and generates the 12-char hex session_id.
         self._store  = SessionStore()
 
     # ------------------------------------------------------------------
@@ -86,6 +226,35 @@ class ModellingAgent:
     # ------------------------------------------------------------------
 
     def observe(self) -> AgentState:
+        """Fetch and pre-compute all metrics; return a fully populated AgentState.
+
+        All computation here is deterministic Python — no LLM call is made.
+        The results form the context given to the LLM in ``think()``.
+
+        Pipeline (in order):
+          1. ``fetch_production_data``        — raw DB rows for prod + prev period
+          2. ``fetch_statistical_assessment`` — 26-week mean / σ / range categories
+          3. ``compute_period_change``        — week-on-week relative % changes
+          4. ``compute_market_trend``         — Rule 1 UK market direction verdict
+          5. ``compute_rag``                  — deterministic Python RAG colours
+
+        After computing these, the session is registered in session.db with
+        the resolved ``prod_period`` (e.g. 2521 = 2025 week 21).
+
+        Returns
+        -------
+        AgentState
+            Fully populated state object; ``llm_decision`` is still ``None``.
+
+        Examples
+        --------
+        >>> agent = ModellingAgent()
+        >>> state = agent.observe()
+        >>> state.python_rag.prod_period  # e.g. 2521
+        >>> [r.color.value for r in state.python_rag.results]  # ['green', 'yellow']
+        """
+        # Capture ISO timestamp before the work starts so the step_log
+        # duration reflects wall-clock time including DB I/O.
         t0 = _now()
         t  = time.monotonic()
 
@@ -96,23 +265,33 @@ class ModellingAgent:
         python_rag = compute_rag(stats, changes, trend)
 
         duration_ms = int((time.monotonic() - t) * 1000)
+
+        # prod_period is resolved inside compute_rag so we read it back
+        # from the RAG result rather than computing it again.
         prod_period = python_rag.prod_period
 
-        # Register session now that we know the prod_period
+        # Register the session now that we know which production period
+        # we are reviewing; this writes the row to sessions table in session.db.
         session_id = self._store.start(prod_period)
         print(f"[session: {session_id}]")
 
         companies = ", ".join(r.company for r in python_rag.results)
+
+        # Tier 2 log: lightweight one-line summary for quick querying.
         self._store.log_step(
             "observe", t0,
             f"Fetched data for period {prod_period}. Companies: {companies}.",
         )
+
+        # Tier 3 log: full I/O payload for debugging and audit.
         self._store.log_trace(
             "observe",
             input_data  = {"prod_period": prod_period, "stat_weeks": _STAT_WEEKS},
             output_data = {
                 "companies": companies,
                 "market_change_pct": trend.market_change_pct,
+                # Flatten the RAG results into {company: colour_string} for
+                # easy comparison later without deserialising Pydantic models.
                 "python_rag": {r.company: r.color.value for r in python_rag.results},
             },
             duration_ms = duration_ms,
@@ -128,10 +307,48 @@ class ModellingAgent:
     # ------------------------------------------------------------------
 
     def think(self, state: AgentState) -> LLMDecision:
+        """Call the LLM with the pre-computed metrics and return a structured verdict.
+
+        Uses OpenAI Structured Outputs (``beta.chat.completions.parse``) so
+        the SDK enforces the ``LLMDecision`` JSON schema at the API level —
+        the LLM cannot return a free-form string even if it tries to refuse.
+
+        ``temperature=0`` makes the output deterministic for a fixed prompt:
+        running the same week twice should produce the same colours.
+
+        Parameters
+        ----------
+        state :
+            AgentState populated by ``observe()``.
+
+        Returns
+        -------
+        LLMDecision
+            Validated Pydantic object with per-company verdicts and narrative.
+
+        Raises
+        ------
+        RuntimeError
+            If the LLM returns a refusal or the parsed field is ``None``
+            (can happen if the model declines due to content policy).
+
+        Examples
+        --------
+        >>> agent = ModellingAgent()
+        >>> state = agent.observe()
+        >>> decision = agent.think(state)
+        >>> decision.verdicts[0].justification  # plain-English one-liner
+        """
         t0     = _now()
         t      = time.monotonic()
+
+        # Assemble the user-facing portion of the prompt from the pre-computed
+        # metric sections plus the rules document.
         prompt = _build_prompt(state, self._rules)
 
+        # ``parse`` is the Structured Outputs endpoint: it guarantees the
+        # response validates against LLMDecision or raises a validation error,
+        # meaning we never receive malformed JSON here.
         completion = self._client.beta.chat.completions.parse(
             model           = _MODEL,
             messages        = [
@@ -143,20 +360,29 @@ class ModellingAgent:
         )
 
         duration_ms = int((time.monotonic() - t) * 1000)
+
+        # ``parsed`` is ``None`` only on a content-policy refusal; the SDK
+        # still returns a 200 but sets finish_reason to "refusal".
         decision    = completion.choices[0].message.parsed
         if decision is None:
             raise RuntimeError(
                 "LLM returned a refusal or malformed structured output — "
                 f"finish_reason={completion.choices[0].finish_reason!r}"
             )
+
         usage        = completion.usage
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 
+        # Tier 2: note which colours were assigned and how many tokens were used.
         self._store.log_step(
             "think", t0,
             f"LLM assigned colours: {verdicts_str}. "
             f"Tokens: {usage.prompt_tokens} in / {usage.completion_tokens} out.",
         )
+
+        # Tier 3: store the full prompt and raw JSON response for replay /
+        # fine-tuning analysis.  model_dump_json() converts the Pydantic
+        # object back to a compact JSON string for storage.
         self._store.log_llm_call(
             step_name     = "think",
             model         = _MODEL,
@@ -174,12 +400,34 @@ class ModellingAgent:
     # ------------------------------------------------------------------
 
     def act(self, state: AgentState) -> None:
+        """Print the final report, write the RAG audit log, and close the session.
+
+        Side-effects (in order):
+          1. Prints a formatted report with LLM verdicts, Python cross-check,
+             and the analyst narrative.
+          2. Writes one ``rag_audit`` row per company to ``data/rag_audit.db``.
+          3. Writes a tier-2 step summary and tier-3 trace to the logging DBs.
+          4. Calls ``SessionStore.finalize`` which generates an LLM summary
+             and deterministic keyword tags for this session.
+
+        Parameters
+        ----------
+        state :
+            AgentState with ``llm_decision`` populated by ``think()``.
+
+        Examples
+        --------
+        >>> agent = ModellingAgent()
+        >>> state = agent.observe()
+        >>> state.llm_decision = agent.think(state)
+        >>> agent.act(state)  # prints report and persists all logs
+        """
         t0       = _now()
         t        = time.monotonic()
         decision = state.llm_decision
         prod     = state.python_rag.prod_period
 
-        # Display
+        # ── Terminal report ──────────────────────────────────────────
         print(f"\n{'=' * 64}")
         print(f"  Production Period {prod} — Modelling Results Review")
         print(f"{'=' * 64}")
@@ -197,7 +445,9 @@ class ModellingAgent:
         print(decision.narrative)
         print(f"{'=' * 64}\n")
 
-        # RAG audit log
+        # ── RAG audit log ────────────────────────────────────────────
+        # Flatten Pydantic objects to plain dicts so log_rag_run stays
+        # independent of the agent's Pydantic schema.
         llm_rows = [
             {
                 "company":       v.company,
@@ -228,13 +478,17 @@ class ModellingAgent:
         ]
         log_rag_run(prod, llm_rows, python_rows)
 
-        # Step log
+        # ── Agreement count for the step log ─────────────────────────
+        # A "match" requires both company name AND colour to be identical.
+        # We iterate over LLM verdicts and look up each one in the Python
+        # results list — O(n²) but n is always very small (≤10 companies).
         agreements = sum(
             1 for v in decision.verdicts
             if any(r.company == v.company and r.color.value == v.color.value
                    for r in state.python_rag.results)
         )
         duration_ms = int((time.monotonic() - t) * 1000)
+
         self._store.log_step(
             "act", t0,
             f"Displayed report. LLM/Python agreement: {agreements}/{len(decision.verdicts)}.",
@@ -250,7 +504,8 @@ class ModellingAgent:
             duration_ms = duration_ms,
         )
 
-        # Finalize: generate summary + tags
+        # Finalize: generate an LLM summary sentence and write keyword tags.
+        # This is intentionally the last step so it captures the full session.
         self._store.finalize(state, decision, self._client)
 
     # ------------------------------------------------------------------
@@ -258,7 +513,21 @@ class ModellingAgent:
     # ------------------------------------------------------------------
 
     def run(self) -> LLMDecision:
-        state            = self.observe()
+        """Execute the full observe → think → act cycle and return the LLM verdict.
+
+        Returns
+        -------
+        LLMDecision
+            The structured verdict produced by the LLM for this run.
+
+        Examples
+        --------
+        >>> agent = ModellingAgent()
+        >>> decision = agent.run()
+        >>> [v.color.value for v in decision.verdicts]
+        ['green', 'yellow']
+        """
+        state              = self.observe()
         state.llm_decision = self.think(state)
         self.act(state)
         return state.llm_decision
@@ -283,6 +552,28 @@ _SYSTEM_PROMPT = textwrap.dedent("""\
 
 
 def _fmt_stats(stats: StatisticalAssessment) -> str:
+    """Format the statistical assessment block for the LLM prompt.
+
+    Each metric line shows the current value, the 26-week mean, and both
+    sigma bands.  Formatting is aligned so the LLM can parse structure
+    without needing Markdown tables.
+
+    Parameters
+    ----------
+    stats :
+        Populated ``StatisticalAssessment`` from ``fetch_statistical_assessment``.
+
+    Returns
+    -------
+    str
+        Multi-line string ready for direct inclusion in the prompt.
+
+    Examples
+    --------
+    >>> block = _fmt_stats(stats)
+    >>> block.startswith("STATISTICAL ASSESSMENT")
+    True
+    """
     lines = [f"STATISTICAL ASSESSMENT (baseline: last {stats.weeks_analysed} weeks):"]
     for a in stats.assessments:
         lines.append(f"  {a.company}:")
@@ -298,6 +589,24 @@ def _fmt_stats(stats: StatisticalAssessment) -> str:
 
 
 def _fmt_changes(changes: PeriodChangeAssessment) -> str:
+    """Format the period-on-period change block for the LLM prompt.
+
+    Parameters
+    ----------
+    changes :
+        Populated ``PeriodChangeAssessment`` from ``compute_period_change``.
+
+    Returns
+    -------
+    str
+        Multi-line string with relative change, category, and raw values.
+
+    Examples
+    --------
+    >>> block = _fmt_changes(changes)
+    >>> "PERIOD-ON-PERIOD CHANGES" in block
+    True
+    """
     lines = ["PERIOD-ON-PERIOD CHANGES:"]
     for c in changes.assessments:
         lines.append(f"  {c.company}:")
@@ -311,6 +620,24 @@ def _fmt_changes(changes: PeriodChangeAssessment) -> str:
 
 
 def _fmt_trend(trend: MarketTrendAssessment) -> str:
+    """Format the market trend block for the LLM prompt.
+
+    Parameters
+    ----------
+    trend :
+        Populated ``MarketTrendAssessment`` from ``compute_market_trend``.
+
+    Returns
+    -------
+    str
+        One header line (overall UK market change) plus one line per company.
+
+    Examples
+    --------
+    >>> block = _fmt_trend(trend)
+    >>> "MARKET TREND" in block
+    True
+    """
     lines = [f"MARKET TREND (UK market change: {trend.market_change_pct:+.1f}%):"]
     for r in trend.results:
         lines.append(
@@ -321,6 +648,24 @@ def _fmt_trend(trend: MarketTrendAssessment) -> str:
 
 
 def _build_prompt(state: AgentState, rules: str) -> str:
+    """Assemble the full user prompt from rules and pre-computed metric blocks.
+
+    The prompt follows a structured layout so the LLM processes information
+    in a consistent order: rules first (sets the schema), then trend
+    (Rule 1), then stats (Rule 2), then changes (Rule 3/4).
+
+    Parameters
+    ----------
+    state :
+        Fully populated ``AgentState`` from ``observe()``.
+    rules :
+        The full text of ``rules.md``.
+
+    Returns
+    -------
+    str
+        Complete user prompt ready to send to the LLM.
+    """
     return "\n\n".join([
         "## Acceptance Rules\n" + rules,
         _fmt_trend(state.trend),

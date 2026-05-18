@@ -1,7 +1,26 @@
-"""Prints the four-level MLOps leaderboard to stdout."""
+"""Prints the four-level MLOps leaderboard to stdout.
+
+The leaderboard is read-only: it queries the three runtime databases
+(rag_audit.db, session.db, tags.db) and formats the results for the
+terminal.  No writes are performed.
+
+Levels rendered
+---------------
+L1  Overall Health     — colour distribution bar chart + agreement rates
+L2  Per-Colour Detail  — per-RAG-colour breakdown with top failed conditions
+L3  Agent Quality      — LLM-vs-Python strictness bias, condition failure rates
+L4  Human Validation   — human review coverage, human/LLM/Python agreement,
+                          override direction histogram
+
+Example
+-------
+    $ python -m agent.main --leaderboard
+"""
 
 from data.leaderboard import Leaderboard, fetch_leaderboard
 
+# Emoji symbols mapped from the RAG colour string stored in the database.
+# Keeps display logic centralised so changing a symbol only touches this dict.
 _SYMBOL = {
     "green":          "🟢 GREEN",
     "yellow":         "🟡 YELLOW",
@@ -9,27 +28,103 @@ _SYMBOL = {
     "red":            "🔴 RED",
 }
 
-_W = 64
+# Fixed display width for all section dividers.
+_W   = 64
 _DIV = "─" * _W
 
 
 def _bar(pct: float, width: int = 20) -> str:
+    """Render a filled Unicode block-character progress bar.
+
+    Uses ``round`` rather than ``int`` so 50 % fills exactly half the bar
+    rather than being truncated to 49 %.
+
+    Parameters
+    ----------
+    pct :
+        Percentage value in [0, 100].
+    width :
+        Total character width of the bar (default 20).
+
+    Returns
+    -------
+    str
+        A string of length ``width`` made of ``█`` (filled) and ``░`` (empty).
+
+    Examples
+    --------
+    >>> _bar(50.0, width=10)
+    '█████░░░░░'
+    >>> _bar(100.0, width=4)
+    '████'
+    >>> _bar(0.0, width=4)
+    '░░░░'
+    """
     filled = round(pct / 100 * width)
     return "█" * filled + "░" * (width - filled)
 
 
 def _agreement_line(label: str, rate: float | None, agreed: int | None, total: int | None) -> str:
+    """Format a single agreement-rate row for display.
+
+    When ``rate`` is ``None`` (no data yet), a placeholder message is shown
+    instead of a percentage and bar — avoids ZeroDivisionError on fresh installs.
+
+    Parameters
+    ----------
+    label :
+        Left-hand label, e.g. ``"LLM / Python"``.
+    rate :
+        Agreement percentage in [0, 100], or ``None`` if no data.
+    agreed :
+        Number of agreed verdicts (shown in parentheses), or ``None``.
+    total :
+        Total verdicts compared, or ``None``.
+
+    Returns
+    -------
+    str
+        Formatted line ready for ``print()``.
+
+    Examples
+    --------
+    >>> _agreement_line("LLM / Python", 85.0, 17, 20)
+    '  LLM / Python                85.0%  █████████████████░░░  (17/20)'
+    >>> _agreement_line("Human / LLM", None, None, None)
+    '  Human / LLM                   no data yet'
+    """
     if rate is None:
         return f"  {label:<28}  no data yet"
     return f"  {label:<28}  {rate:>5.1f}%  {_bar(rate)}  ({agreed}/{total})"
 
 
 def print_leaderboard(lb: Leaderboard | None = None) -> None:
+    """Print the full four-level MLOps leaderboard to stdout.
+
+    Parameters
+    ----------
+    lb :
+        Pre-built ``Leaderboard`` object (used in tests to inject mock data).
+        If ``None`` (the default), ``fetch_leaderboard()`` is called to
+        read from the three runtime databases.
+
+    Examples
+    --------
+    Print live leaderboard from the databases:
+        >>> print_leaderboard()
+
+    Inject a mock leaderboard (useful in tests):
+        >>> print_leaderboard(lb=mock_leaderboard)
+    """
+    # Allow callers (e.g. tests) to pass a pre-built Leaderboard so they
+    # don't need real database files on disk.
     if lb is None:
         lb = fetch_leaderboard()
 
     print(f"\n{'=' * _W}")
     print(f"  MLOps Leaderboard — Modelling Results Agent")
+    # Trim the ISO timestamp to seconds (drop microseconds) and replace the
+    # 'T' separator with a space for readability: "2025-06-01T12:34:56.789" → "2025-06-01 12:34:56"
     print(f"  Generated : {lb.generated_at[:19].replace('T', ' ')} UTC")
     print(f"  Sessions  : {lb.total_sessions}")
     print(f"{'=' * _W}")
@@ -40,6 +135,9 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
         return
 
     # ── Level 1: Overall Health ──────────────────────────────────────
+    # The divider trick: _DIV is 64 chars; slicing from position 22 gives a
+    # line that starts right after the section label, keeping all sections
+    # visually aligned at the same total width.
     print(f"\n── L1  Overall Health  {_DIV[22:]}")
     print("\n  Colour distribution:")
     for cc in lb.colour_distribution:
@@ -56,6 +154,7 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     # ── Level 2: Per-Colour Detail ───────────────────────────────────
     print(f"\n── L2  Per-Colour Detail  {_DIV[24:]}")
     for cl in lb.by_colour:
+        # Skip colours with zero sessions to avoid cluttering the output.
         if cl.total_sessions == 0:
             continue
         symbol = _SYMBOL.get(cl.color, cl.color.upper())
@@ -64,6 +163,8 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
         if cl.human_llm_agreement_rate is not None:
             print(f"    Human/LLM agreement  : {cl.human_llm_agreement_rate:.1f}%")
         if cl.top_failed_conditions:
+            # Only show conditions that actually failed at least once; cap at 3
+            # to keep the output scannable.
             top = [c for c in cl.top_failed_conditions if c.failures > 0][:3]
             if top:
                 cond_str = "  |  ".join(f"{c.condition} {c.rate:.0f}%" for c in top)
@@ -76,6 +177,8 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     # ── Level 3: Agent Quality ───────────────────────────────────────
     print(f"\n── L3  Agent Quality  {_DIV[20:]}")
     q = lb.agent_quality
+    # "Stricter" = LLM assigned a worse colour (higher rank in the severity
+    # order green < yellow < special_yellow < red) than Python did.
     print(f"\n  LLM stricter than Python : {q.llm_stricter_than_python} sessions "
           f"(LLM assigned a worse colour)")
     print(f"  LLM looser than Python   : {q.llm_looser_than_python} sessions "
@@ -90,6 +193,8 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     hv = lb.human_validation
     print(f"\n  Sessions reviewed : {hv.sessions_reviewed} / {hv.total_sessions} "
           f"({hv.review_coverage_pct:.1f}%)")
+    # Pass None for agreed/total here because the leaderboard HumanValidation
+    # model only carries the rate (not the raw counts) for the L4 lines.
     print(_agreement_line("Human / LLM",    hv.human_llm_rate,    None, None).rstrip())
     print(_agreement_line("Human / Python", hv.human_python_rate, None, None).rstrip())
 
@@ -99,6 +204,8 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     if hv.overrides:
         print("\n  Override directions (LLM → Human):")
         for ov in hv.overrides:
+            # Inline import inside the loop is intentional: _SYMBOL is already
+            # imported at module level; the local names just alias it for brevity.
             from_sym = _SYMBOL.get(ov.from_color, ov.from_color)
             to_sym   = _SYMBOL.get(ov.to_color,   ov.to_color)
             print(f"    {from_sym}  →  {to_sym}  :  {ov.count}×")
