@@ -24,10 +24,11 @@ Three-tier logging (managed by ``SessionStore``):
 
 LLM structured output
 ---------------------
-``client.beta.chat.completions.parse`` is the OpenAI Structured Outputs
-API: the SDK automatically validates the JSON response against the
-``LLMDecision`` Pydantic schema and sets ``parsed`` on the choice
-object.  ``temperature=0`` makes results deterministic for a given input.
+Anthropic tool use with a forced ``tool_choice`` is used for structured
+outputs: the model must call the ``submit_rag_decision`` tool, whose
+``input_schema`` is derived from the ``LLMDecision`` Pydantic model,
+guaranteeing a schema-valid response.  A retry loop re-attempts on
+``ValidationError`` for additional robustness.
 """
 
 import os
@@ -36,8 +37,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from openai import OpenAI
-from pydantic import BaseModel
+import anthropic
+from pydantic import BaseModel, ValidationError
 
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
@@ -46,9 +47,16 @@ from data.rag_audit import log_rag_run
 from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
+from dotenv import load_dotenv
 
-# GPT-4o-mini: cheap, fast, and accurate enough for structured RAG decisions.
-_MODEL      = "gpt-4o-mini"
+# Load environment variables from .env file
+load_dotenv()
+
+# claude-haiku-4-5: fast and cost-efficient, equivalent tier to gpt-4o-mini.
+_MODEL      = "claude-haiku-4-5-20251001"
+
+# Retries on schema-validation failure before raising.
+_LLM_RETRIES = 3
 
 # Path to the business rules document that the LLM reads every run.
 # Storing rules in Markdown (rather than hard-coding in the prompt) makes
@@ -200,18 +208,17 @@ class ModellingAgent:
     """
 
     def __init__(self) -> None:
-        """Initialise the OpenAI client, load rules, and create a new session store.
+        """Initialise the Anthropic client, load rules, and create a new session store.
 
-        ``max_retries=3`` in the OpenAI client means transient HTTP errors
-        (rate-limit 429, network timeouts) are retried automatically with
-        exponential back-off before raising an exception.
+        ``max_retries=3`` means transient HTTP errors (rate-limit 429, network
+        timeouts) are retried automatically with exponential back-off.
 
         Raises
         ------
         KeyError
-            If the ``OPEN_AI_API_KEY`` environment variable is not set.
+            If the ``ANTHROPIC_API_KEY`` environment variable is not set.
         """
-        self._client = OpenAI(api_key=os.environ["OPEN_AI_API_KEY"], max_retries=3)
+        self._client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3)
 
         # Read the entire rules document into memory once at startup so
         # every call to think() uses the same snapshot for the session.
@@ -309,9 +316,11 @@ class ModellingAgent:
     def think(self, state: AgentState) -> LLMDecision:
         """Call the LLM with the pre-computed metrics and return a structured verdict.
 
-        Uses OpenAI Structured Outputs (``beta.chat.completions.parse``) so
-        the SDK enforces the ``LLMDecision`` JSON schema at the API level —
-        the LLM cannot return a free-form string even if it tries to refuse.
+        Uses Anthropic tool use with ``tool_choice`` forced to
+        ``submit_rag_decision``, whose ``input_schema`` is the
+        ``LLMDecision`` JSON schema.  The model must populate the tool
+        input — it cannot return free text.  A retry loop (up to
+        ``_LLM_RETRIES``) re-attempts on ``ValidationError``.
 
         ``temperature=0`` makes the output deterministic for a fixed prompt:
         running the same week twice should produce the same colours.
@@ -346,38 +355,45 @@ class ModellingAgent:
         # metric sections plus the rules document.
         prompt = _build_prompt(state, self._rules)
 
-        # ``parse`` is the Structured Outputs endpoint: it guarantees the
-        # response validates against LLMDecision or raises a validation error,
-        # meaning we never receive malformed JSON here.
-        completion = self._client.beta.chat.completions.parse(
-            model           = _MODEL,
-            messages        = [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user",   "content": prompt},
-            ],
-            response_format = LLMDecision,
-            temperature     = 0,
-        )
+        last_error: Exception | None = None
+        for attempt in range(_LLM_RETRIES):
+            response = self._client.messages.create(
+                model       = _MODEL,
+                max_tokens  = 4096,
+                system      = _SYSTEM_PROMPT,
+                tools       = [{
+                    "name":         "submit_rag_decision",
+                    "description":  "Submit the structured RAG verdict for all companies.",
+                    "input_schema": LLMDecision.model_json_schema(),
+                }],
+                tool_choice = {"type": "tool", "name": "submit_rag_decision"},
+                messages    = [{"role": "user", "content": prompt}],
+            )
+            try:
+                tool_block = next(
+                    b for b in response.content if b.type == "tool_use"
+                )
+                decision = LLMDecision.model_validate(tool_block.input)
+                break
+            except (StopIteration, ValidationError) as exc:
+                last_error = exc
+                continue
+        else:
+            raise RuntimeError(
+                f"LLM failed to return a valid structured response after "
+                f"{_LLM_RETRIES} attempts"
+            ) from last_error
 
         duration_ms = int((time.monotonic() - t) * 1000)
 
-        # ``parsed`` is ``None`` only on a content-policy refusal; the SDK
-        # still returns a 200 but sets finish_reason to "refusal".
-        decision    = completion.choices[0].message.parsed
-        if decision is None:
-            raise RuntimeError(
-                "LLM returned a refusal or malformed structured output — "
-                f"finish_reason={completion.choices[0].finish_reason!r}"
-            )
-
-        usage        = completion.usage
+        usage        = response.usage
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 
         # Tier 2: note which colours were assigned and how many tokens were used.
         self._store.log_step(
             "think", t0,
             f"LLM assigned colours: {verdicts_str}. "
-            f"Tokens: {usage.prompt_tokens} in / {usage.completion_tokens} out.",
+            f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out.",
         )
 
         # Tier 3: store the full prompt and raw JSON response for replay /
@@ -388,8 +404,8 @@ class ModellingAgent:
             model         = _MODEL,
             prompt        = prompt,
             response      = decision.model_dump_json(),
-            input_tokens  = usage.prompt_tokens,
-            output_tokens = usage.completion_tokens,
+            input_tokens  = usage.input_tokens,
+            output_tokens = usage.output_tokens,
             duration_ms   = duration_ms,
         )
 
@@ -547,7 +563,7 @@ _SYSTEM_PROMPT = textwrap.dedent("""\
          health, period-on-period changes, data quality, and final verdict.
 
     Apply the rules exactly as written. Do not invent new criteria.
-    Temperature is 0 — be consistent and precise.
+    Be consistent and precise.
 """)
 
 

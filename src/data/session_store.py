@@ -32,7 +32,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from openai import OpenAI
+import anthropic
 
 # Absolute paths derived from this file's location.
 DATA_DIR   = Path(__file__).resolve().parents[2] / "data"
@@ -40,10 +40,8 @@ TAGS_DB    = DATA_DIR / "tags.db"
 SESSION_DB = DATA_DIR / "session.db"
 TRACES_DB  = DATA_DIR / "traces.db"
 
-# GPT-4o-mini is used for the session summary because the summary is a
-# short (≤150 token) write-once artifact; using the same model as the main
-# agent avoids introducing a second API dependency.
-_SUMMARY_MODEL  = "gpt-4o-mini"
+# claude-haiku-4-5: same model as the main agent; cheap for short summaries.
+_SUMMARY_MODEL  = "claude-haiku-4-5-20251001"
 _SUMMARY_TOKENS = 150
 
 
@@ -226,7 +224,7 @@ class SessionStore:
         conn.close()
         return self.session_id
 
-    def finalize(self, state, llm_decision, client: OpenAI) -> None:
+    def finalize(self, state, llm_decision, client: anthropic.Anthropic) -> None:
         """Generate an LLM summary and deterministic tags, then close the session.
 
         This is always the last call in the agent lifecycle.  It:
@@ -243,7 +241,7 @@ class SessionStore:
         llm_decision :
             ``LLMDecision`` returned by the ``think`` step.
         client :
-            Initialised OpenAI client (shared with the main agent to avoid
+            Initialised Anthropic client (shared with the main agent to avoid
             creating a second connection).
         """
         summary = _generate_summary(self.session_id, state, llm_decision, client)
@@ -529,7 +527,7 @@ _SUMMARY_SYSTEM = (
 )
 
 
-def _generate_summary(session_id: str, state, llm_decision, client: OpenAI) -> str:
+def _generate_summary(session_id: str, state, llm_decision, client: anthropic.Anthropic) -> str:
     """Generate a 2–3 sentence plain-English summary of the session using the LLM.
 
     The summary is stored in the ``sessions`` table and is the cheapest way
@@ -550,7 +548,7 @@ def _generate_summary(session_id: str, state, llm_decision, client: OpenAI) -> s
     llm_decision :
         ``LLMDecision`` from the ``think`` step.
     client :
-        Shared OpenAI client instance.
+        Shared Anthropic client instance.
 
     Returns
     -------
@@ -600,13 +598,10 @@ def _generate_summary(session_id: str, state, llm_decision, client: OpenAI) -> s
         if failed:
             lines.append(f"{v.company} failed conditions: {', '.join(failed)}")
 
-    response = client.chat.completions.create(
-        model    = _SUMMARY_MODEL,
-        messages = [
-            {"role": "system", "content": _SUMMARY_SYSTEM},
-            {"role": "user",   "content": "\n".join(lines)},
-        ],
-        max_tokens  = _SUMMARY_TOKENS,
-        temperature = 0,
+    response = client.messages.create(
+        model      = _SUMMARY_MODEL,
+        max_tokens = _SUMMARY_TOKENS,
+        system     = _SUMMARY_SYSTEM,
+        messages   = [{"role": "user", "content": "\n".join(lines)}],
     )
-    return response.choices[0].message.content.strip()
+    return response.content[0].text.strip()
