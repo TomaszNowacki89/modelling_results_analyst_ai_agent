@@ -232,7 +232,7 @@ class ModellingAgent:
     # Observe
     # ------------------------------------------------------------------
 
-    def observe(self) -> AgentState:
+    def observe(self, period: int | None = None) -> AgentState:
         """Fetch and pre-compute all metrics; return a fully populated AgentState.
 
         All computation here is deterministic Python — no LLM call is made.
@@ -248,6 +248,13 @@ class ModellingAgent:
         After computing these, the session is registered in session.db with
         the resolved ``prod_period`` (e.g. 2521 = 2025 week 21).
 
+        Parameters
+        ----------
+        period :
+            YYWW integer of the production period to analyse (e.g. ``2519``).
+            When ``None`` (default) the period is derived from the system clock
+            as ``current_week - 1``.
+
         Returns
         -------
         AgentState
@@ -259,14 +266,17 @@ class ModellingAgent:
         >>> state = agent.observe()
         >>> state.python_rag.prod_period  # e.g. 2521
         >>> [r.color.value for r in state.python_rag.results]  # ['green', 'yellow']
+        >>> state = agent.observe(period=2510)
+        >>> state.python_rag.prod_period
+        2510
         """
         # Capture ISO timestamp before the work starts so the step_log
         # duration reflects wall-clock time including DB I/O.
         t0 = _now()
         t  = time.monotonic()
 
-        data       = fetch_production_data()
-        stats      = fetch_statistical_assessment(weeks=_STAT_WEEKS)
+        data       = fetch_production_data(prod_period=period)
+        stats      = fetch_statistical_assessment(weeks=_STAT_WEEKS, prod_period=period)
         changes    = compute_period_change(data)
         trend      = compute_market_trend(data)
         python_rag = compute_rag(stats, changes, trend)
@@ -528,8 +538,15 @@ class ModellingAgent:
     # Run loop
     # ------------------------------------------------------------------
 
-    def run(self) -> LLMDecision:
+    def run(self, period: int | None = None) -> LLMDecision:
         """Execute the full observe → think → act cycle and return the LLM verdict.
+
+        Parameters
+        ----------
+        period :
+            YYWW integer of the production period to analyse (e.g. ``2519``).
+            When ``None`` (default) the period is derived from the system clock
+            as ``current_week - 1``.
 
         Returns
         -------
@@ -542,8 +559,10 @@ class ModellingAgent:
         >>> decision = agent.run()
         >>> [v.color.value for v in decision.verdicts]
         ['green', 'yellow']
+        >>> decision = agent.run(period=2510)
+        >>> decision.verdicts[0].color
         """
-        state              = self.observe()
+        state              = self.observe(period=period)
         state.llm_decision = self.think(state)
         self.act(state)
         return state.llm_decision

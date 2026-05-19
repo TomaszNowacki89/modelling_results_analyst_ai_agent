@@ -272,6 +272,7 @@ def _assess(value: float, historical: list[float], metric: str) -> MetricAssessm
 def fetch_statistical_assessment(
     weeks: int = 12,
     db_path: Path = DB_PATH,
+    prod_period: int | None = None,
 ) -> StatisticalAssessment:
     """Fetch the last ``weeks`` weeks of history and assess the current period.
 
@@ -293,6 +294,10 @@ def fetch_statistical_assessment(
         Number of historical weeks to include in the baseline (default 26).
     db_path :
         Path to the SQLite database.
+    prod_period :
+        YYWW integer of the production period to assess (e.g. ``2519``).
+        When ``None`` (default) the period is derived from the system clock
+        as ``current_week - 1``.
 
     Returns
     -------
@@ -308,9 +313,13 @@ def fetch_statistical_assessment(
     2523
     >>> sa.assessments[0].wrmsle.range_category
     RangeCategory.range_1
+    >>> sa = fetch_statistical_assessment(weeks=26, prod_period=2510)
+    >>> sa.prod_period
+    2510
     """
-    current     = _current_yyww()
-    prod_period = _offset_period(current, -1)
+    if prod_period is None:
+        current     = _current_yyww()
+        prod_period = _offset_period(current, -1)
 
     # Generate the list of YYWW periods that form the historical window.
     # offset -(i+1) means: prod_period - 1 week, - 2 weeks, …, - weeks weeks.

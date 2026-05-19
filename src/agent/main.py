@@ -3,8 +3,14 @@ Entry point for the Modelling Results AI Agent.
 
 Usage
 -----
-Run the full observe → think → act cycle:
+Run the full observe → think → act cycle (defaults to last week):
     python -m agent.main
+
+Analyse a specific historical period (YYWW format, e.g. 2519 = 2025 week 19):
+    python -m agent.main --period 2519
+
+Backfill a range of historical periods (inclusive, no HITL available):
+    python -m agent.main --backfill-range 2501 2519
 
 Prompt a human analyst to review verdicts after the run:
     python -m agent.main --review
@@ -16,6 +22,9 @@ The ``--review`` flag activates the Human-in-the-Loop (HITL) path: after
 the agent prints its RAG verdicts, the CLI prompts an analyst to confirm or
 override each company's colour. Those responses are written to
 ``data/session.db`` and surface in the L4 leaderboard tier.
+
+Note: ``--review`` is not supported with ``--backfill-range`` because
+interactive prompts per-period are impractical at scale.
 """
 
 import argparse
@@ -31,20 +40,75 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent.agent import ModellingAgent
 from agent.leaderboard_report import print_leaderboard
+from data.db_fetcher import _offset_period
 from data.human_feedback import prompt_human_review
+
+
+def _run_single(period: int | None, review: bool) -> None:
+    """Run one full agent cycle for ``period`` (or the current period if None)."""
+    agent    = ModellingAgent()
+    decision = agent.run(period=period)
+
+    if review:
+        llm_verdicts    = [{"company": v.company, "color": v.color.value} for v in decision.verdicts]
+        python_verdicts = []
+
+        from data.rag_audit import DB_PATH as AUDIT_DB
+        if AUDIT_DB.exists():
+            conn = sqlite3.connect(AUDIT_DB)
+            rows = conn.execute(
+                "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
+                (len(llm_verdicts),)
+            ).fetchall()
+            conn.close()
+            python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
+
+        prod_period = 0
+        if AUDIT_DB.exists():
+            conn = sqlite3.connect(AUDIT_DB)
+            row  = conn.execute("SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1").fetchone()
+            conn.close()
+            prod_period = row[0] if row else 0
+
+        prompt_human_review(
+            session_id      = agent._store.session_id,
+            prod_period     = prod_period,
+            llm_verdicts    = llm_verdicts,
+            python_verdicts = python_verdicts,
+        )
+
+
+def _periods_in_range(start: int, end: int) -> list[int]:
+    """Return the ordered list of YYWW periods from ``start`` to ``end`` inclusive.
+
+    Uses ``_offset_period`` for correct year-boundary wrapping.
+    """
+    periods = []
+    current = start
+    while current <= end:
+        periods.append(current)
+        current = _offset_period(current, +1)
+    return periods
 
 
 def main() -> None:
     """Parse CLI arguments and dispatch to the appropriate workflow.
 
-    Two top-level modes:
-      * ``--leaderboard``  — read-only; prints stats and exits immediately.
-      * (default)          — runs the full agent and optionally triggers HITL.
+    Three top-level modes:
+      * ``--leaderboard``        — read-only; prints stats and exits immediately.
+      * ``--backfill-range``     — runs the agent for every period in a YYWW range.
+      * (default / ``--period``) — runs the agent for one period and optionally HITL.
 
     Examples
     --------
-    Run the agent silently (no human review prompt):
+    Run for the most recent completed week:
         $ python -m agent.main
+
+    Analyse a specific historical period:
+        $ python -m agent.main --period 2519
+
+    Backfill weeks 1–19 of 2025:
+        $ python -m agent.main --backfill-range 2501 2519
 
     Run with HITL review after the agent finishes:
         $ python -m agent.main --review
@@ -63,6 +127,26 @@ def main() -> None:
         action="store_true",
         help="Print the MLOps leaderboard and exit (no agent run)",
     )
+    parser.add_argument(
+        "--period",
+        type=int,
+        metavar="YYWW",
+        help=(
+            "Analyse a specific historical production period instead of the "
+            "most recent week (e.g. --period 2519 for 2025 week 19)"
+        ),
+    )
+    parser.add_argument(
+        "--backfill-range",
+        nargs=2,
+        type=int,
+        metavar=("START", "END"),
+        help=(
+            "Run the agent for every period from START to END inclusive "
+            "(YYWW format, e.g. --backfill-range 2501 2519). "
+            "--review is not supported in this mode."
+        ),
+    )
     args = parser.parse_args()
 
     # Short-circuit: leaderboard is purely read-only — no LLM call needed.
@@ -70,47 +154,25 @@ def main() -> None:
         print_leaderboard()
         return
 
-    # Run the full observe → think → act cycle.
-    agent    = ModellingAgent()
-    decision = agent.run()
+    # Backfill mode: iterate over every period in the specified range.
+    if args.backfill_range:
+        if args.review:
+            parser.error("--review is not supported with --backfill-range")
+        start, end = args.backfill_range
+        if start > end:
+            parser.error(f"START ({start}) must be <= END ({end})")
+        periods = _periods_in_range(start, end)
+        print(f"Backfilling {len(periods)} period(s): {periods[0]} -> {periods[-1]}")
+        for p in periods:
+            print(f"\n{'─' * 40}")
+            print(f"  Backfilling period {p} ...")
+            print(f"{'─' * 40}")
+            _run_single(period=p, review=False)
+        print(f"\nBackfill complete. {len(periods)} period(s) written to the database.")
+        return
 
-    if args.review:
-        # Convert Pydantic verdict objects to plain dicts for the HITL prompt.
-        llm_verdicts    = [{"company": v.company, "color": v.color.value} for v in decision.verdicts]
-        python_verdicts = []  # populated below from the agent's stored rag_audit rows
-
-        # Re-fetch the Python RAG verdicts from the most-recently-written
-        # rag_audit rows.  We read from the DB rather than carrying them in
-        # memory so the HITL path works even if main() is split across
-        # process boundaries in future.
-        from data.rag_audit import DB_PATH as AUDIT_DB
-        if AUDIT_DB.exists():
-            conn = sqlite3.connect(AUDIT_DB)
-            # LIMIT matches the number of companies so we only grab the
-            # rows just written by this run (newest rows = highest IDs).
-            rows = conn.execute(
-                "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
-                (len(llm_verdicts),)
-            ).fetchall()
-            conn.close()
-            python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
-
-        # The prod_period is stored in rag_audit at write time; we derive it
-        # here instead of passing it through the call stack to keep main()
-        # self-contained.
-        prod_period = 0
-        if AUDIT_DB.exists():
-            conn = sqlite3.connect(AUDIT_DB)
-            row  = conn.execute("SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1").fetchone()
-            conn.close()
-            prod_period = row[0] if row else 0
-
-        prompt_human_review(
-            session_id      = agent._store.session_id,
-            prod_period     = prod_period,
-            llm_verdicts    = llm_verdicts,
-            python_verdicts = python_verdicts,
-        )
+    # Single-period mode (default: current week - 1, or --period override).
+    _run_single(period=args.period, review=args.review)
 
 
 if __name__ == "__main__":
