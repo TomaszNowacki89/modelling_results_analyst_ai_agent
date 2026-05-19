@@ -221,7 +221,10 @@ def _current_yyww() -> int:
     return _to_yyww(iso.year, iso.week)
 
 
-def fetch_production_data(db_path: Path = DB_PATH) -> ProductionData:
+def fetch_production_data(
+    db_path: Path = DB_PATH,
+    prod_period: int | None = None,
+) -> ProductionData:
     """Fetch modelling results and market data for the two most recent periods.
 
     The "production period" is always the week *before* the current week
@@ -243,6 +246,10 @@ def fetch_production_data(db_path: Path = DB_PATH) -> ProductionData:
     db_path :
         Path to the SQLite database file.  Defaults to ``data/simulation.db``
         relative to the repository root.
+    prod_period :
+        YYWW integer of the production period to fetch (e.g. ``2519``).
+        When ``None`` (default) the period is derived from the system clock
+        as ``current_week - 1``.
 
     Returns
     -------
@@ -257,10 +264,14 @@ def fetch_production_data(db_path: Path = DB_PATH) -> ProductionData:
     ['Babyfun', 'Happybaby']
     >>> data.modelling_results[0].prod_period  # e.g. 2523
     2523
+    >>> data = fetch_production_data(prod_period=2510)
+    >>> data.modelling_results[0].prod_period
+    2510
     """
-    current     = _current_yyww()
-    prod_period = _offset_period(current, -1)  # the period being reviewed
-    prev_period = _offset_period(current, -2)  # the comparison baseline
+    if prod_period is None:
+        current     = _current_yyww()
+        prod_period = _offset_period(current, -1)  # the period being reviewed
+    prev_period = _offset_period(prod_period, -1)  # the comparison baseline
 
     conn = sqlite3.connect(db_path)
     cur  = conn.cursor()
