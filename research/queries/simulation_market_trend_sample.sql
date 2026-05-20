@@ -1,1 +1,1 @@
-SELECT * FROM market_trend LIMIT 5;
+SELECT * FROM market_trend LIMIT ?;

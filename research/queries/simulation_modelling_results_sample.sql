@@ -1,1 +1,1 @@
-SELECT * FROM modelling_results LIMIT 5;
+SELECT * FROM modelling_results LIMIT ?;

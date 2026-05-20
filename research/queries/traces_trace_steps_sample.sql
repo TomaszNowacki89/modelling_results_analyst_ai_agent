@@ -1,1 +1,1 @@
-SELECT * FROM trace_steps LIMIT 5;
+SELECT * FROM trace_steps LIMIT ?;

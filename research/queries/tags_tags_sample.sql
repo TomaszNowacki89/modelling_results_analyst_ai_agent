@@ -1,1 +1,1 @@
-SELECT * FROM tags LIMIT 5;
+SELECT * FROM tags LIMIT ?;

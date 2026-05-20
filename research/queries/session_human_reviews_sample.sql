@@ -1,1 +1,1 @@
-SELECT * FROM human_reviews LIMIT 5;
+SELECT * FROM human_reviews LIMIT ?;

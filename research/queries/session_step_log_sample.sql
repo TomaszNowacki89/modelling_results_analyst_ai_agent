@@ -1,1 +1,1 @@
-SELECT * FROM step_log LIMIT 5;
+SELECT * FROM step_log LIMIT ?;
