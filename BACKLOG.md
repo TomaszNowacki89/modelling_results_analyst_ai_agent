@@ -47,6 +47,7 @@
 20. Feed human overrides back into the agent as few-shot examples in the system prompt — the most direct way to make the "learns over time" goal real.
 21. Add runtime agreement-rate alerting: if LLM/Python agreement drops below a configurable threshold across the last N runs, log a warning or flag the session.
 22. Add a scheduler entry point (e.g. a `run_scheduled.py` or cron example) so the agent can be triggered weekly rather than only from the CLI.
+23. **Prompt caching for `rules.md`** — move `rules.md` out of the user message and into the system prompt as a second `cache_control: ephemeral` text block; `_build_prompt()` becomes metrics-only. Cleaner separation (rules = model instructions, metrics = per-run data) and positions the stable prefix for server-side caching. Note: Haiku 4.5 requires a 4,096-token minimum to activate caching; the current stable prefix (~2,600 tokens) falls short, so the `cache_control` marker is structural groundwork — it will activate silently once item #20 (few-shot examples, ~450 tokens) pushes the prefix over the threshold. Immediate benefit today: backfill mode and the 3-retry loop. Verify activation via `usage.cache_read_input_tokens` in `traces.db`.
 
 ---
 
