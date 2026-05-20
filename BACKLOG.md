@@ -48,11 +48,12 @@
 21. Add runtime agreement-rate alerting: if LLM/Python agreement drops below a configurable threshold across the last N runs, log a warning or flag the session.
 22. Add a scheduler entry point (e.g. a `run_scheduled.py` or cron example) so the agent can be triggered weekly rather than only from the CLI.
 23. **Prompt caching for `rules.md`** — move `rules.md` out of the user message and into the system prompt as a second `cache_control: ephemeral` text block; `_build_prompt()` becomes metrics-only. Cleaner separation (rules = model instructions, metrics = per-run data) and positions the stable prefix for server-side caching. Note: Haiku 4.5 requires a 4,096-token minimum to activate caching; the current stable prefix (~2,600 tokens) falls short, so the `cache_control` marker is structural groundwork — it will activate silently once item #20 (few-shot examples, ~450 tokens) pushes the prefix over the threshold. Immediate benefit today: backfill mode and the 3-retry loop. Verify activation via `usage.cache_read_input_tokens` in `traces.db`.
+24. **Rules refinement cycle with HITL sign-off and audit log** — add a `--refine-rules` CLI command that closes the rules governance loop. When triggered (manually or after a configurable number of periods), the command: (1) queries `human_reviews` for overrides and free-text reasoning, `rag_audit` for systematic LLM/Python disagreements, and `tags.db` for condition failure patterns over the review window; (2) calls a Sonnet-class model (reasoning task, not classification — Haiku is insufficient here) to analyse the patterns and propose specific, cited amendments to `rules.md`; (3) presents each proposed change interactively in the CLI for the analyst to accept, reject, or edit; (4) on acceptance, applies the change to `rules.md` and appends a structured entry to `docs/rules_refinement_log.md` recording: what changed (before/after text), why (the data patterns and override count that motivated it), when (ISO date + YYWW range reviewed), and who approved (reviewer ID). The log file is committed to git alongside `rules.md` so the full governance trail is version-controlled. Refinement cycle length (N periods) is left as a configurable constant — decision deferred; candidates are 13 periods (one quarter) or 26 periods (half-year).
 
 ---
 
 ## P7 — Nice to have
-23. Add `mypy` type-checking to pre-commit and CI (types are mostly present already — would catch issues with `None`/`Optional` quickly).
-24. Upgrade `.pre-commit-config.yaml` hooks from `v3.2.0` (2021) to current versions.
-25. Add a `--period` CLI flag to `main.py` to allow backfilling a specific YYWW period instead of always using current week.
-26. Add a `--dry-run` flag that runs observe + think but skips DB writes — useful for testing without polluting logs.
+25. Add `mypy` type-checking to pre-commit and CI (types are mostly present already — would catch issues with `None`/`Optional` quickly).
+26. Upgrade `.pre-commit-config.yaml` hooks from `v3.2.0` (2021) to current versions.
+27. Add a `--period` CLI flag to `main.py` to allow backfilling a specific YYWW period instead of always using current week.
+28. Add a `--dry-run` flag that runs observe + think but skips DB writes — useful for testing without polluting logs.
