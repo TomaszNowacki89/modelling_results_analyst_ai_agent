@@ -1,1 +1,1 @@
-SELECT * FROM llm_calls LIMIT 5;
+SELECT * FROM llm_calls LIMIT ?;
