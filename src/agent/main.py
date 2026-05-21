@@ -28,9 +28,12 @@ interactive prompts per-period are impractical at scale.
 """
 
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 # Allow ``python -m agent.main`` to resolve sibling package ``data.*`` by
 # inserting the ``src/`` directory at the front of the module search path.
@@ -38,13 +41,26 @@ from pathlib import Path
 # directory on disk, so Python won't find it automatically.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+# Load .env before reading any env vars.  agent.py also calls load_dotenv(),
+# but it hasn't been imported yet at this point, so we do it here first.
+load_dotenv()
+
+# ── Environment-variable defaults ─────────────────────────────────────────────
+# CLI flags always take precedence; these are only used when no corresponding
+# flag is supplied, so a scheduled BAU run needs no CLI arguments at all.
+_ENV_MODE     = os.getenv("RUN_MODE",       "").strip().lower()
+_ENV_PERIOD   = os.getenv("RUN_PERIOD",     "").strip()
+_ENV_BF_START = os.getenv("BACKFILL_START", "").strip()
+_ENV_BF_END   = os.getenv("BACKFILL_END",   "").strip()
+_ENV_REVIEWER = os.getenv("REVIEWER_ID",    "").strip()
+
 from agent.agent import ModellingAgent
 from agent.leaderboard_report import print_leaderboard
 from data.db_fetcher import _offset_period
 from data.human_feedback import prompt_human_review
 
 
-def _run_single(period: int | None, review: bool) -> None:
+def _run_single(period: int | None, review: bool, reviewer_id: str | None = None) -> None:
     """Run one full agent cycle for ``period`` (or the current period if None)."""
     agent    = ModellingAgent()
     decision = agent.run(period=period)
@@ -75,6 +91,7 @@ def _run_single(period: int | None, review: bool) -> None:
             prod_period     = prod_period,
             llm_verdicts    = llm_verdicts,
             python_verdicts = python_verdicts,
+            reviewer_id     = reviewer_id,
         )
 
 
@@ -149,6 +166,46 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
+
+    # RUN_PERIOD → --period default (ignored if --period was already given)
+    if args.period is None and _ENV_PERIOD:
+        try:
+            args.period = int(_ENV_PERIOD)
+        except ValueError:
+            print(f"Warning: RUN_PERIOD={_ENV_PERIOD!r} is not a valid YYWW integer — ignoring.")
+
+    # BACKFILL_START / BACKFILL_END → --backfill-range default
+    if args.backfill_range is None and _ENV_BF_START and _ENV_BF_END:
+        try:
+            args.backfill_range = [int(_ENV_BF_START), int(_ENV_BF_END)]
+        except ValueError:
+            print(
+                f"Warning: BACKFILL_START={_ENV_BF_START!r} or "
+                f"BACKFILL_END={_ENV_BF_END!r} is not a valid integer — ignoring."
+            )
+
+    # RUN_MODE is applied only when no explicit mode flag was passed via CLI.
+    # Explicit CLI flags (--leaderboard, --backfill-range, --review) always win.
+    _cli_mode_set = args.leaderboard or (args.backfill_range is not None) or args.review
+    if not _cli_mode_set and _ENV_MODE and _ENV_MODE != "bau":
+        if _ENV_MODE == "leaderboard":
+            args.leaderboard = True
+        elif _ENV_MODE == "backfill":
+            if args.backfill_range is None:
+                parser.error(
+                    "RUN_MODE=backfill requires BACKFILL_START and BACKFILL_END to be set in .env"
+                )
+        elif _ENV_MODE == "review":
+            args.review = True
+        else:
+            print(f"Warning: unknown RUN_MODE={_ENV_MODE!r} — defaulting to bau.")
+
+    # REVIEWER_ID → passed to prompt_human_review to skip the interactive prompt
+    reviewer_id: str | None = _ENV_REVIEWER or None
+
+    # ── Dispatch ──────────────────────────────────────────────────────────────
+
     # Short-circuit: leaderboard is purely read-only — no LLM call needed.
     if args.leaderboard:
         print_leaderboard()
@@ -167,12 +224,12 @@ def main() -> None:
             print(f"\n{'─' * 40}")
             print(f"  Backfilling period {p} ...")
             print(f"{'─' * 40}")
-            _run_single(period=p, review=False)
+            _run_single(period=p, review=False, reviewer_id=None)
         print(f"\nBackfill complete. {len(periods)} period(s) written to the database.")
         return
 
     # Single-period mode (default: current week - 1, or --period override).
-    _run_single(period=args.period, review=args.review)
+    _run_single(period=args.period, review=args.review, reviewer_id=reviewer_id)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,7 @@ def prompt_human_review(
     llm_verdicts:    list[dict],   # [{"company": ..., "color": ...}]
     python_verdicts: list[dict],
     db_path:         Path = SESSION_DB,
+    reviewer_id:     str | None = None,
 ) -> None:
     """Run an interactive CLI prompt for a human analyst to review agent verdicts.
 
@@ -209,9 +210,12 @@ def prompt_human_review(
     """
     print("\n── Human Review ──────────────────────────────────────────")
 
-    # ``or "unknown"`` handles an empty string (analyst pressed Enter without
-    # typing) so the reviewer_id column is never an empty string in the DB.
-    reviewer_id = input("Reviewer ID (initials / username): ").strip() or "unknown"
+    # Use the pre-supplied reviewer ID (from REVIEWER_ID in .env) if available;
+    # otherwise fall back to the interactive prompt.
+    if reviewer_id:
+        print(f"Reviewer: {reviewer_id}")
+    else:
+        reviewer_id = input("Reviewer ID (initials / username): ").strip() or "unknown"
 
     # Build lookup for Python verdicts so we can display them per company
     # without a linear scan for each LLM verdict.
