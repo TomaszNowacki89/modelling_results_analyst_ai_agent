@@ -508,7 +508,8 @@ Bundles all five observe-phase outputs into a single object passed through the l
 ### Constants
 | Constant | Value | Description |
 |---|---|---|
-| `_MODEL` | `"gpt-4o-mini"` | LLM used for the RAG decision |
+| `_MODEL` | `"claude-haiku-4-5-20251001"` | LLM used for the RAG decision |
+| `_LLM_RETRIES` | `3` | Retry attempts on ValidationError |
 | `_STAT_WEEKS` | `26` | Weeks of history for statistical baseline |
 
 ### Class: `ModellingAgent`
@@ -522,10 +523,10 @@ Bundles all five observe-phase outputs into a single object passed through the l
 Calls all five data/computation functions, starts the session in `session.db`, logs the observe step and a trace, returns `AgentState`.
 
 #### `think(state) → LLMDecision`
-Builds the prompt (formatted metrics + rules), calls `client.beta.chat.completions.parse()` with `response_format=LLMDecision`, validates the result is not `None` (raises `RuntimeError` on refusal), logs the LLM call and step.
+Builds the metrics-only user prompt via `_build_prompt(state)`, constructs a two-block system list (`role_instructions` + `rules.md` with `cache_control: ephemeral`), calls `client.messages.create()` with `tool_choice` forced to `submit_rag_decision`, retries up to `_LLM_RETRIES` times on `ValidationError`, logs the LLM call and step.
 
 #### `act(state) → None`
-Prints the formatted report, calls `log_rag_run()` to persist the audit row, logs the act step and trace, calls `self._store.finalize()` to generate the LLM summary and tags.
+Prints the formatted report, calls `log_rag_run()` to persist the audit row, logs the act step and trace, calls `self._store.finalize()` to generate the LLM summary and tags, then calls `check_agreement_alert()` to surface any drift warning.
 
 #### `run() → LLMDecision`
 Orchestrates the full loop: `observe()` → `think()` → `act()`. Returns `LLMDecision` for optional downstream use (e.g. HITL review).
@@ -543,12 +544,11 @@ Formats `PeriodChangeAssessment` as relative change % + category label per metri
 #### `_fmt_trend(trend) → str`
 Formats `MarketTrendAssessment` as a one-line verdict per company showing both % changes.
 
-#### `_build_prompt(state, rules) → str`
-Assembles the full user prompt in four sections:
-1. Acceptance rules (full `rules.md` text)
-2. Market trend block
-3. Statistical assessment block
-4. Period change block
+#### `_build_prompt(state) → str`
+Assembles the **user-message** portion of the prompt — metrics only. Rules have moved to the system prompt (Backlog #23). Three sections:
+1. Market trend block
+2. Statistical assessment block
+3. Period change block
 
 ---
 
@@ -807,24 +807,108 @@ Main render function. Fetches the leaderboard if `lb` is not provided. Prints al
 
 ## `src/agent/main.py`
 
-CLI entry point. Parses arguments, runs the agent, and optionally triggers HITL or leaderboard.
+CLI entry point. Parses arguments, runs the agent, and optionally triggers HITL, leaderboard, or rules refinement.
 
 ### Flags
 
 | Flag | Action |
 |---|---|
-| _(none)_ | Run the agent for the current production period |
+| _(none)_ | Run the agent for the current production period (or `RUN_PERIOD` from `.env`) |
+| `--period YYWW` | Run the agent for a specific historical period |
+| `--backfill-range START END` | Run the agent for every period in a YYWW range |
 | `--review` | Run the agent, then prompt for human review |
 | `--leaderboard` | Print the leaderboard and exit (no agent run) |
+| `--refine-rules` | Run the rules governance cycle (no agent run) |
+
+### Environment variable defaults
+
+All flags have corresponding `.env` equivalents (`RUN_MODE`, `RUN_PERIOD`, `BACKFILL_START`, `BACKFILL_END`, `REVIEWER_ID`). CLI flags always take precedence. This allows `scripts/run_scheduled.py` to invoke `main()` with no arguments for a fully `.env`-driven scheduled run.
 
 ### `main() → None`
 
-With `--leaderboard`: calls `print_leaderboard()` and returns.
+Dispatch order (highest priority first):
+1. `--leaderboard` → `print_leaderboard()`, return.
+2. `--refine-rules` → `run_refine_rules(reviewer_id)`, return.
+3. `--backfill-range` → iterate `_periods_in_range()`, call `_run_single()` for each.
+4. Default / `--period` / `--review` → `_run_single(period, review, reviewer_id)`.
 
-With `--review` after the agent run:
-1. Extracts LLM verdicts from `LLMDecision`.
-2. Fetches Python verdicts from the last N rows of `rag_audit.db` (where N = number of companies).
-3. Fetches `prod_period` from the most recent `rag_audit` row.
-4. Calls `prompt_human_review()`.
+### `_run_single(period, review, reviewer_id) → None`
 
-Without `--review`: just runs the agent.
+Runs one full agent cycle. With `--review`: extracts LLM and Python verdicts from the agent output and the most-recent `rag_audit` rows, then calls `prompt_human_review()`.
+
+---
+
+## `src/agent/refine_rules.py`
+
+Rules governance cycle with human-in-the-loop sign-off (Backlog #24).
+
+### Why this module exists
+
+Three signals indicate that `rules.md` may have drifted from the intended logic:
+1. **LLM/Python disagreements** — repeated condition-level mismatches between the LLM and Python engines suggest an ambiguous rule.
+2. **Human analyst overrides** — direct evidence that the rules (as applied by the LLM) don't match the analyst's mental model.
+3. **Systematic tag patterns** — repeated `*_failed:*` tags indicate conditions that fail more than expected, possibly because a threshold needs recalibration.
+
+### Functions
+
+#### `_gather_evidence(window) → dict`
+Queries the most recent `window` distinct production periods from `rag_audit.db`, `session.db` (human_reviews), and `tags.db`. Returns a dict with keys: `periods`, `disagreements`, `human_overrides`, `tag_counts`, `total_audit_rows`.
+
+#### `_generate_proposals(evidence, rules_text, client) → list[dict]`
+Sends evidence + current `rules.md` to `claude-sonnet-4-6` (via tool_use for structured output). Returns a list of proposal dicts, each with: `rule_section`, `current_text`, `proposed_text`, `rationale`.
+
+**Why Sonnet?** This is a synthesis/reasoning task — cross-referencing patterns across many rows and proposing coherent rule edits. Haiku is optimised for classification, not multi-document reasoning.
+
+#### `_interactive_review(proposals, rules_text, reviewer_id) → tuple[str, list[dict]]`
+Interactive CLI: for each proposal, the analyst types `a` (accept), `e` (edit), or `r` (reject). Applies accepted changes to `rules_text` in-place and returns `(updated_rules_text, accepted_amendments)`.
+
+#### `_append_log_entry(accepted, periods, reviewer_id) → None`
+Appends a structured Markdown entry to `docs/rules_refinement_log.md` recording what changed, why, when, and who approved it. Creates the file with a header if it does not exist.
+
+#### `run_refine_rules(reviewer_id) → None`
+Public entry point called by `main.py`. Orchestrates the full four-step cycle: gather → propose → review → apply. Writes updated `rules.md` and appends to the refinement log.
+
+| Config variable | Default | Meaning |
+|---|---|---|
+| `REFINE_RULES_WINDOW` | 26 | Periods to analyse |
+
+---
+
+## `src/data/rag_audit.py` — agreement alerting addition
+
+In addition to `log_rag_run()`, this module now provides:
+
+#### `check_agreement_alert(db_path, threshold, window) → bool`
+
+Examines the `agreed` column for the most recent `window` rows. If the agreement rate is below `threshold`, prints a formatted warning and returns `True`.
+
+Called automatically at the end of every `ModellingAgent.act()`. Can also be called standalone for monitoring checks.
+
+| Config variable | Default | Meaning |
+|---|---|---|
+| `AGREEMENT_ALERT_THRESHOLD` | 0.70 | Minimum acceptable agreement fraction |
+| `AGREEMENT_ALERT_WINDOW` | 10 | Number of most-recent rows to examine |
+
+---
+
+## `scripts/run_scheduled.py`
+
+Thin wrapper for scheduled/automated runs (Backlog #22). Adds `src/` to `sys.path` and calls `agent.main.main()` directly. All configuration comes from `.env` — no CLI arguments needed.
+
+```bash
+# Typical weekly cron invocation:
+python scripts/run_scheduled.py
+```
+
+See `scripts/cron_example.sh` for a production-ready bash wrapper with log rotation and error alerting.
+
+---
+
+## `scripts/cron_example.sh`
+
+Annotated bash template showing how to invoke `run_scheduled.py` from cron, systemd, or any other scheduler. Includes:
+- Path and venv configuration
+- Environment variable injection
+- Exit code capture
+- Optional email/Slack alerting on failure
+- Log file rotation (keeps last 30 log files)

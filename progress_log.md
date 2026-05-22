@@ -1,6 +1,6 @@
 # Progress Log — Modelling Results Interpreter AI Agent
 
-> Last updated: 2026-05-18
+> Last updated: 2026-05-22
 
 ---
 
@@ -128,6 +128,24 @@
 
 ---
 
+### Phase 7 — MLOps Loop Closure
+
+**Commit: `Add .env-driven production config and period analysis notebook`** *(Backlog #26, #27)*
+- **#26 — `.env`-driven production config**: extended `.env.example` with `RUN_MODE`, `RUN_PERIOD`, `BACKFILL_START`, `BACKFILL_END`, `REVIEWER_ID`; `main.py` now reads these env vars before `argparse` via `python-dotenv` (CLI flags always override); `prompt_human_review()` accepts `reviewer_id` to skip interactive prompt; enables zero-argument scheduled runs via `scripts/run_scheduled.py`
+- **#27 — Period analysis notebook**: `research/period_analysis.ipynb` with three sections:
+  - RAG conditions heatmap (`px.imshow`, discrete 6-colour scale mapping condition met/not-met and verdict colours)
+  - Metric time-series with UK market overlay (`px.line` with `facet_row`; year-gap fixed by converting YYWW → ISO dates via `datetime.date.fromisocalendar`)
+  - Market-following heatmap (C2 verdict across all periods and companies, `px.imshow` with 2-colour discrete scale)
+  - Rules displayed as rendered Markdown in the notebook for reference
+
+**Commit: `Add agreement alerting, scheduler, prompt caching, and rules refinement`** *(Backlog #21, #22, #23, #24)*
+- **#21 — Agreement-rate alerting**: `check_agreement_alert()` in `src/data/rag_audit.py`; sliding window of last N rows (default 10); configurable threshold (default 70%); called automatically at the end of every `act()`; configurable via `AGREEMENT_ALERT_THRESHOLD` / `AGREEMENT_ALERT_WINDOW` in `.env`
+- **#22 — Scheduler entry point**: `scripts/run_scheduled.py` (imports and calls `main()`; adds `src/` to path; zero CLI flags needed when `.env` is configured); `scripts/cron_example.sh` (annotated bash wrapper with log rotation, venv activation, exit-code handling, and optional Slack/email alerting)
+- **#23 — Prompt caching**: `rules.md` moved from user message into a second system-prompt block with `cache_control: ephemeral`; `_build_prompt()` now takes only `state` (metrics only); system parameter to `messages.create()` is a list of two content dicts; structural groundwork for Haiku caching threshold (activates when prefix > 4,096 tokens)
+- **#24 — Rules refinement cycle**: `src/agent/refine_rules.py` with `run_refine_rules()` entry point; queries `human_reviews` + `rag_audit` + `tags.db` for evidence; calls `claude-sonnet-4-6` to propose amendments (tool_use for structured output); interactive `a/e/r` CLI for per-proposal accept/edit/reject; applies accepted changes to `rules.md` and appends structured entries to `docs/rules_refinement_log.md`; `--refine-rules` flag wired into `main.py`
+
+---
+
 ## Planned Work (from Backlog)
 
 ### P2 — Tests *(not started)*
@@ -171,13 +189,15 @@
 
 ---
 
-### P6 — Loop Closure / Core MLOps Capability *(not started)*
+### P6 — Loop Closure / Core MLOps Capability *(partially done)*
 
-| # | Item | Notes |
-|---|------|-------|
-| 20 | Feed human overrides back as few-shot examples in the system prompt | Most direct path to "learns over time"; overrides in `human_reviews` table are the training signal |
-| 21 | Runtime agreement-rate alerting | If LLM/Python agreement drops below a configurable threshold over the last N runs, log a warning or flag the session |
-| 22 | Weekly scheduler entry point | Add `run_scheduled.py` or a cron example so the agent triggers automatically rather than only from the CLI |
+| # | Item | Status |
+|---|------|--------|
+| 20 | Feed human overrides back as few-shot examples in the system prompt | Not started — most direct path to "learns over time" |
+| 21 | Runtime agreement-rate alerting | ✅ Done — `check_agreement_alert()` in `rag_audit.py` |
+| 22 | Weekly scheduler entry point | ✅ Done — `scripts/run_scheduled.py` + `scripts/cron_example.sh` |
+| 23 | Prompt caching for `rules.md` | ✅ Done — system-prompt second block with `cache_control: ephemeral` |
+| 24 | Rules refinement cycle with HITL sign-off | ✅ Done — `src/agent/refine_rules.py`, `--refine-rules` CLI flag |
 
 ---
 
@@ -202,7 +222,7 @@
 | P3 | Dependencies & Tooling | 4 | 0 | 4 |
 | P4 | README & Docs | 2 | 2 | 0 |
 | P5 | Code Quality | 4 | 0 | 4 |
-| P6 | Loop Closure (MLOps) | 3 | 0 | 3 |
+| P6 | Loop Closure (MLOps) | 6 | 5 | 1 (#20 few-shot examples) |
 | P7 | Nice to Have | 4 | 0 | 4 |
 | — | Code Documentation | 1 | 1 | 0 |
-| **Total** | | **27** | **8** | **19 (+1 manual)** |
+| **Total** | | **30** | **13** | **17 (+1 manual)** |

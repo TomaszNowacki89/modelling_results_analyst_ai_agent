@@ -12,7 +12,7 @@ This project automates that decision:
 
 1. **Fetches** the current and previous week's modelling results from a SQLite database.
 2. **Computes** statistical baselines, period-on-period changes, and market-trend alignment using pure Python.
-3. **Asks a language model** (GPT-4o-mini) to read all computed metrics plus a markdown rules document and assign a colour verdict — GREEN / YELLOW / SPECIAL YELLOW / RED — to each company.
+3. **Asks a language model** (Claude Haiku 4.5) to read all computed metrics against a markdown rules document (served from the system-prompt cache for efficiency) and assign a colour verdict — GREEN / YELLOW / SPECIAL YELLOW / RED — to each company.
 4. **Cross-checks** the LLM verdict against a deterministic Python RAG engine running the same rules.
 5. **Logs** every run across three database tiers: fast tags → LLM-generated summaries → full traces.
 6. **Tracks quality** over time via a four-level MLOps leaderboard and optional human-in-the-loop feedback.
@@ -81,29 +81,38 @@ Retrieval order: tags → summaries → traces. Only fetch traces when you need 
 ```
 .
 ├── data/
-│   └── simulation.db          Static toy dataset (2025–2026)
+│   └── simulation.db              Static toy dataset (2025–2026)
+├── docs/
+│   ├── architecture.md            Deep-dive design documentation
+│   ├── modules.md                 Per-file function reference
+│   └── rules_refinement_log.md    Governance log for rules.md amendments
+├── research/
+│   └── period_analysis.ipynb      Post-run analysis notebook (RAG heatmap, time-series, market-following)
 ├── scripts/
-│   └── create_database.py     Regenerates simulation.db from scratch
+│   ├── create_database.py         Regenerates simulation.db from scratch
+│   ├── run_scheduled.py           Scheduled entry point (no CLI flags needed — reads from .env)
+│   └── cron_example.sh            Annotated cron/bash template for weekly runs
 ├── src/
 │   ├── data/
-│   │   ├── db_fetcher.py      Fetches current + previous period from simulation.db
-│   │   ├── stats.py           Statistical baseline assessment (mean, σ, ranges)
-│   │   ├── change.py          Period-on-period relative change computation
-│   │   ├── trend.py           Market trend alignment (Rule 1)
-│   │   ├── rag_audit.py       Logs LLM vs Python verdicts to rag_audit.db
-│   │   ├── session_store.py   Three-tier session logging
-│   │   ├── human_feedback.py  Human-in-the-loop review storage
-│   │   └── leaderboard.py     Four-level MLOps leaderboard data builder
+│   │   ├── db_fetcher.py          Fetches current + previous period from simulation.db
+│   │   ├── stats.py               Statistical baseline assessment (mean, σ, ranges)
+│   │   ├── change.py              Period-on-period relative change computation
+│   │   ├── trend.py               Market trend alignment (Rule 1)
+│   │   ├── rag_audit.py           Logs LLM vs Python verdicts; agreement-rate alerting
+│   │   ├── session_store.py       Three-tier session logging
+│   │   ├── human_feedback.py      Human-in-the-loop review storage
+│   │   └── leaderboard.py         Four-level MLOps leaderboard data builder
 │   └── agent/
-│       ├── main.py            CLI entry point (--review, --leaderboard flags)
-│       ├── agent.py           ModellingAgent: observe → think → act loop
-│       ├── rag.py             Deterministic Python RAG cross-check
-│       ├── rules.md           Markdown rules document the LLM reads
+│       ├── main.py                CLI entry point (--review, --leaderboard, --refine-rules flags)
+│       ├── agent.py               ModellingAgent: observe → think → act loop
+│       ├── rag.py                 Deterministic Python RAG cross-check
+│       ├── rules.md               Acceptance rules document (system-prompt cached)
+│       ├── refine_rules.py        Rules governance cycle (Backlog #24)
 │       └── leaderboard_report.py  Terminal renderer for the leaderboard
-├── .env.example               Copy to .env and fill in your API key
-├── BACKLOG.md                 Prioritised improvement backlog
-├── Makefile                   init / install / format / test targets
-└── requirements.txt           Dependencies
+├── .env.example                   Copy to .env and fill in your API key + optional config
+├── BACKLOG.md                     Prioritised improvement backlog
+├── Makefile                       init / install / format / test targets
+└── requirements.txt               Dependencies
 ```
 
 ---
@@ -122,10 +131,16 @@ This creates `.venv`, upgrades pip, and installs all dependencies.
 
 ```bash
 cp .env.example .env
-# Edit .env and set your real OpenAI API key
+# Edit .env and set your real Anthropic API key
 ```
 
 `.env` is gitignored — never commit it.
+
+`.env.example` documents all optional configuration variables:
+- `RUN_MODE` / `RUN_PERIOD` / `BACKFILL_START` / `BACKFILL_END` — drive `run_scheduled.py` without CLI flags
+- `REVIEWER_ID` — skip the interactive initials prompt in `--review` and `--refine-rules`
+- `AGREEMENT_ALERT_THRESHOLD` / `AGREEMENT_ALERT_WINDOW` — tune the runtime drift alert
+- `REFINE_RULES_WINDOW` — how many periods to analyse in `--refine-rules`
 
 ### 3. (Re)generate the simulation database
 
@@ -200,6 +215,38 @@ python agent/main.py --leaderboard
 ```
 
 Prints the four-level leaderboard — no agent run performed.
+
+### Analyse a specific historical period
+
+```bash
+python agent/main.py --period 2619
+```
+
+Runs the full agent cycle for a specific YYWW period.
+
+### Backfill a range of periods
+
+```bash
+python agent/main.py --backfill-range 2501 2519
+```
+
+Runs the agent for every period in the range, writing all results to the databases.
+
+### Refine the rules document (Backlog #24)
+
+```bash
+python agent/main.py --refine-rules
+```
+
+Queries the last N periods of `human_reviews`, `rag_audit`, and `tags.db` for evidence of LLM drift and analyst disagreement, then calls `claude-sonnet-4-6` to propose specific amendments to `rules.md`. Each proposal is shown interactively — accept, edit, or reject before any change is written. Accepted changes are applied to `rules.md` and logged to `docs/rules_refinement_log.md`.
+
+### Scheduled/automated run
+
+```bash
+python scripts/run_scheduled.py
+```
+
+No CLI flags required. All configuration comes from `.env`. See `scripts/cron_example.sh` for a production cron wrapper with log rotation and error alerting.
 
 ---
 
