@@ -18,10 +18,20 @@ Prompt a human analyst to review verdicts after the run:
 Print the four-level MLOps leaderboard and exit (no LLM call):
     python -m agent.main --leaderboard
 
+Analyse historical patterns and propose amendments to rules.md (Backlog #24):
+    python -m agent.main --refine-rules
+
 The ``--review`` flag activates the Human-in-the-Loop (HITL) path: after
 the agent prints its RAG verdicts, the CLI prompts an analyst to confirm or
 override each company's colour. Those responses are written to
 ``data/session.db`` and surface in the L4 leaderboard tier.
+
+The ``--refine-rules`` flag runs the rules governance cycle: it queries
+``human_reviews``, ``rag_audit``, and ``tags.db`` for evidence of LLM drift
+and analyst disagreement, calls a Sonnet-class model to propose amendments,
+and presents them interactively for analyst approval before writing any change.
+Accepted amendments are applied to ``rules.md`` and logged to
+``docs/rules_refinement_log.md``.
 
 Note: ``--review`` is not supported with ``--backfill-range`` because
 interactive prompts per-period are impractical at scale.
@@ -56,6 +66,7 @@ _ENV_REVIEWER = os.getenv("REVIEWER_ID",    "").strip()
 
 from agent.agent import ModellingAgent
 from agent.leaderboard_report import print_leaderboard
+from agent.refine_rules import run_refine_rules
 from data.db_fetcher import _offset_period
 from data.human_feedback import prompt_human_review
 
@@ -164,6 +175,15 @@ def main() -> None:
             "--review is not supported in this mode."
         ),
     )
+    parser.add_argument(
+        "--refine-rules",
+        action="store_true",
+        help=(
+            "Run the rules refinement cycle: analyse LLM/Python disagreements "
+            "and human overrides, call Sonnet to propose amendments to rules.md, "
+            "then interactively approve or reject each proposal (Backlog #24)."
+        ),
+    )
     args = parser.parse_args()
 
     # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
@@ -187,7 +207,7 @@ def main() -> None:
 
     # RUN_MODE is applied only when no explicit mode flag was passed via CLI.
     # Explicit CLI flags (--leaderboard, --backfill-range, --review) always win.
-    _cli_mode_set = args.leaderboard or (args.backfill_range is not None) or args.review
+    _cli_mode_set = args.leaderboard or (args.backfill_range is not None) or args.review or args.refine_rules
     if not _cli_mode_set and _ENV_MODE and _ENV_MODE != "bau":
         if _ENV_MODE == "leaderboard":
             args.leaderboard = True
@@ -209,6 +229,12 @@ def main() -> None:
     # Short-circuit: leaderboard is purely read-only — no LLM call needed.
     if args.leaderboard:
         print_leaderboard()
+        return
+
+    # Rules refinement: interactive cycle — no agent run, just analysis +
+    # proposal + approval.  Reviewer ID from .env skips the initials prompt.
+    if args.refine_rules:
+        run_refine_rules(reviewer_id=reviewer_id)
         return
 
     # Backfill mode: iterate over every period in the specified range.

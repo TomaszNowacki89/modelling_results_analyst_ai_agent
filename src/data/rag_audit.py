@@ -22,15 +22,40 @@ Table: ``rag_audit``
 
 The ``agreed`` column is denormalised (could be computed from the colours)
 but is stored explicitly for fast aggregate queries in the leaderboard.
+
+Agreement-rate alerting (Backlog #21)
+--------------------------------------
+``check_agreement_alert()`` examines the ``agreed`` column across the most
+recent N rows (configurable window) and emits a console warning when the
+LLM/Python agreement rate falls below a configurable threshold.
+
+Why this matters: a sustained drop in agreement is the earliest observable
+signal that the LLM's reasoning has drifted from the deterministic Python
+rules — either because the rules.md was edited, the underlying data
+distribution shifted, or the model began interpreting a rule differently.
+Catching this drift early (before it accumulates into unreliable verdicts)
+allows analysts to trigger the ``--refine-rules`` cycle (Backlog #24) or
+investigate specific periods in the period-analysis notebook (Backlog #27).
+
+Configuration (via .env or environment variables):
+  AGREEMENT_ALERT_THRESHOLD — float 0–1, default 0.70 (70 %)
+  AGREEMENT_ALERT_WINDOW    — int, default 10 (last 10 company-verdict rows)
 """
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 # Absolute path so the module works regardless of the working directory.
 DB_PATH = Path(__file__).resolve().parents[2] / "data" / "rag_audit.db"
+
+# ── Agreement-alert defaults ───────────────────────────────────────────────
+# These are read at call time (not import time) so .env changes take effect
+# without restarting the process.  CLI callers can also pass overrides.
+_DEFAULT_ALERT_THRESHOLD = 0.70  # warn if agreement drops below 70 %
+_DEFAULT_ALERT_WINDOW    = 10    # examine the last 10 company-verdict rows
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS rag_audit (
@@ -149,3 +174,100 @@ def log_rag_run(
     )
     conn.commit()
     conn.close()
+
+
+def check_agreement_alert(
+    db_path:   Path  = DB_PATH,
+    threshold: float | None = None,
+    window:    int   | None = None,
+) -> bool:
+    """Check whether LLM/Python agreement has dropped below the alert threshold.
+
+    Examines the ``agreed`` column for the most recent ``window`` rows in
+    ``rag_audit.db`` and computes the agreement rate.  If the rate falls
+    below ``threshold``, a warning is printed to stdout and this function
+    returns ``True`` (alert fired).
+
+    This is called automatically at the end of ``ModellingAgent.act()`` so
+    every run self-monitors.  The warning text is designed to be actionable:
+    it names the alert window and threshold so the analyst can cross-check
+    in the leaderboard or trigger ``--refine-rules``.
+
+    Why a sliding window instead of all-time agreement?
+    A deteriorating model will drag the all-time rate down slowly, masking
+    the recent trend.  A window of 10 rows (roughly 5 production periods for
+    two companies) gives early warning while filtering single-period outliers.
+
+    Parameters
+    ----------
+    db_path :
+        Path to ``rag_audit.db`` (default: the project-level database file).
+    threshold :
+        Minimum acceptable agreement rate as a fraction (0–1).  Defaults to
+        ``AGREEMENT_ALERT_THRESHOLD`` env var, or ``0.70`` if not set.
+    window :
+        Number of most-recent rows to examine.  Defaults to
+        ``AGREEMENT_ALERT_WINDOW`` env var, or ``10`` if not set.
+
+    Returns
+    -------
+    bool
+        ``True`` if an alert was fired (agreement < threshold), ``False``
+        if agreement is healthy or if there are not enough rows to evaluate.
+
+    Examples
+    --------
+    >>> # Called automatically by ModellingAgent.act(); can also be run
+    >>> # standalone for monitoring checks:
+    >>> fired = check_agreement_alert()
+    >>> fired
+    False  # no alert when agreement is healthy
+    """
+    # Resolve threshold and window from env vars if not explicitly passed.
+    # We read env at call time rather than import time so .env changes are
+    # picked up without restarting the process.
+    if threshold is None:
+        try:
+            threshold = float(os.getenv("AGREEMENT_ALERT_THRESHOLD", _DEFAULT_ALERT_THRESHOLD))
+        except (ValueError, TypeError):
+            threshold = _DEFAULT_ALERT_THRESHOLD
+
+    if window is None:
+        try:
+            window = int(os.getenv("AGREEMENT_ALERT_WINDOW", _DEFAULT_ALERT_WINDOW))
+        except (ValueError, TypeError):
+            window = _DEFAULT_ALERT_WINDOW
+
+    if not db_path.exists():
+        # Database has not been created yet — no data to evaluate.
+        return False
+
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute(
+        # ORDER BY id DESC to get the most recent rows, then wrap in a
+        # sub-select so we can count agreement on exactly the last N rows.
+        "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
+        (window,),
+    ).fetchall()
+    conn.close()
+
+    if len(rows) < 2:
+        # Not enough history to make a meaningful assessment.
+        return False
+
+    n_agreed    = sum(r[0] for r in rows)
+    actual_rate = n_agreed / len(rows)
+
+    if actual_rate < threshold:
+        pct_actual    = round(actual_rate * 100, 1)
+        pct_threshold = round(threshold * 100, 1)
+        print(
+            f"\n⚠️  AGREEMENT ALERT — LLM/Python agreement is {pct_actual}% "
+            f"across the last {len(rows)} verdicts "
+            f"(threshold: {pct_threshold}%).\n"
+            f"   Consider running '--leaderboard' to inspect the trend, or\n"
+            f"   '--refine-rules' to review rules alignment.\n"
+        )
+        return True
+
+    return False

@@ -43,7 +43,7 @@ from pydantic import BaseModel, ValidationError
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
 from data.db_fetcher import ProductionData, fetch_production_data
-from data.rag_audit import log_rag_run
+from data.rag_audit import check_agreement_alert, log_rag_run
 from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
@@ -363,14 +363,47 @@ class ModellingAgent:
 
         # Assemble the user-facing portion of the prompt from the pre-computed
         # metric sections plus the rules document.
-        prompt = _build_prompt(state, self._rules)
+        # Metrics-only prompt — rules have moved to the system blocks below.
+        prompt = _build_prompt(state)
+
+        # ── Prompt caching (Backlog #23) ──────────────────────────────────
+        # The system parameter is a list of content blocks rather than a
+        # plain string.  The second block (rules.md) carries
+        # ``cache_control: ephemeral`` so the Anthropic API can serve it
+        # from cache on repeated calls within the same TTL window.
+        #
+        # Why split into two blocks?
+        # Block 1 (no cache_control) — the brief role description changes
+        #   rarely but is short enough that caching adds no measurable saving.
+        # Block 2 (cache_control: ephemeral) — rules.md is ~2,600 tokens and
+        #   is identical across every run in a session, making it the ideal
+        #   caching candidate.  In backfill mode or on the retry loop, this
+        #   block will be read from cache after the first API call.
+        #
+        # Activation threshold: Haiku 4.5 requires ≥ 4,096 tokens in the
+        # cacheable prefix before server-side caching is activated.  The
+        # current rules block is ~2,600 tokens, so ``cache_read_input_tokens``
+        # will be 0 until item #20 (few-shot examples) pushes the prefix over
+        # the threshold.  The marker is structural groundwork — it activates
+        # silently without any code change once the prefix is large enough.
+        system_blocks = [
+            {
+                "type": "text",
+                "text": _SYSTEM_PROMPT,
+            },
+            {
+                "type": "text",
+                "text": "## Acceptance Rules\n" + self._rules,
+                "cache_control": {"type": "ephemeral"},
+            },
+        ]
 
         last_error: Exception | None = None
         for attempt in range(_LLM_RETRIES):
             response = self._client.messages.create(
                 model       = _MODEL,
                 max_tokens  = 4096,
-                system      = _SYSTEM_PROMPT,
+                system      = system_blocks,
                 tools       = [{
                     "name":         "submit_rag_decision",
                     "description":  "Submit the structured RAG verdict for all companies.",
@@ -534,6 +567,13 @@ class ModellingAgent:
         # This is intentionally the last step so it captures the full session.
         self._store.finalize(state, decision, self._client)
 
+        # ── Agreement-rate alerting (Backlog #21) ─────────────────────────
+        # Check whether LLM/Python agreement has declined over the recent
+        # window of runs.  A sustained drop is an early signal of LLM drift
+        # relative to the deterministic Python rules — useful before it
+        # accumulates into unreliable verdicts seen by analysts.
+        check_agreement_alert()
+
     # ------------------------------------------------------------------
     # Run loop
     # ------------------------------------------------------------------
@@ -682,30 +722,34 @@ def _fmt_trend(trend: MarketTrendAssessment) -> str:
     return "\n".join(lines)
 
 
-def _build_prompt(state: AgentState, rules: str) -> str:
-    """Assemble the full user prompt from rules and pre-computed metric blocks.
+def _build_prompt(state: AgentState) -> str:
+    """Assemble the user prompt from pre-computed metric blocks only.
 
-    The prompt follows a structured layout so the LLM processes information
-    in a consistent order: rules first (sets the schema), then trend
-    (Rule 1), then stats (Rule 2), then changes (Rule 3/4).
+    The ``rules.md`` document is no longer included here — it has been moved
+    to the system prompt as a ``cache_control: ephemeral`` block (Backlog #23).
+    This keeps the user message focused on the per-run data, while the stable
+    rules text is served from cache on repeated runs.
+
+    The prompt order mirrors the rule evaluation sequence so the LLM can
+    work through the data in the same order as a human analyst:
+      1. Market trend   (Rule 1 — highest priority)
+      2. Statistical assessment  (Rule 2)
+      3. Period-on-period changes (Rules 3 / 4)
 
     Parameters
     ----------
     state :
         Fully populated ``AgentState`` from ``observe()``.
-    rules :
-        The full text of ``rules.md``.
 
     Returns
     -------
     str
-        Complete user prompt ready to send to the LLM.
+        User-message portion of the prompt, ready to send to the LLM.
     """
     return "\n\n".join([
-        "## Acceptance Rules\n" + rules,
         _fmt_trend(state.trend),
         _fmt_stats(state.stats),
         _fmt_changes(state.changes),
-        "Apply the RAG rules above to assign a colour and conditions assessment "
-        "for each company, then write the analyst narrative.",
+        "Apply the RAG rules (provided in the system prompt) to assign a colour "
+        "and conditions assessment for each company, then write the analyst narrative.",
     ])

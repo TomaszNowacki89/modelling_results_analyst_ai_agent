@@ -116,9 +116,8 @@ C3 (relative change) ◄── exception: green override when C1+C2+C4 very well
 ### LLM decision (agent.py)
 
 The LLM receives:
-1. The full `rules.md` content
+1. A two-block system prompt: role instructions + `rules.md` (with `cache_control: ephemeral`)
 2. All five computed results, formatted as plain text tables
-3. A system prompt instructing it to apply the rules exactly as written
 
 It returns a `LLMDecision` Pydantic model with structured output (via `client.beta.chat.completions.parse()`). `temperature=0` is used for consistency across runs.
 
@@ -131,6 +130,59 @@ The Python rules are a faithful re-implementation of the markdown rules document
 1. **Simulate the real analyst workflow** — the analyst reads the rules document and eyeballs the numbers, rather than running a script.
 2. **Capture nuance** — the LLM can reason about interactions between conditions that the deterministic rules might not fully express.
 3. **Detect drift** — when LLM and Python disagree, it reveals either a rule ambiguity or a case where the LLM is reasoning differently from the written rules. Both are actionable signals.
+
+---
+
+## Prompt Caching
+
+`rules.md` is placed in the system prompt as a second content block with `cache_control: ephemeral` (Backlog #23). This separates stable content (rules = model instructions, unchanged across runs) from variable content (metrics = per-run data in the user message).
+
+```
+system = [
+    {"type": "text", "text": role_instructions},              # block 1
+    {"type": "text", "text": rules_md, "cache_control": ...}, # block 2 — cacheable
+]
+user = [metrics_prompt]                                        # changes every run
+```
+
+**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. when item #20 few-shot examples are added). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed.
+
+**Immediate benefit even before threshold:** In backfill mode (many runs in one session) and on the 3-attempt retry loop, the second API call reuses the in-flight request cache, reducing latency.
+
+---
+
+## Agreement-Rate Alerting
+
+`check_agreement_alert()` in `rag_audit.py` (Backlog #21) is called at the end of every `act()`. It examines the `agreed` column for the most recent N rows (default: 10) and emits a console warning if the agreement rate falls below a threshold (default: 70%).
+
+**Why a sliding window?** A single outlier period can drop the all-time agreement rate by only a fraction of a percent, masking a real trend. A window of 10 rows (~5 periods for two companies) provides early warning while filtering random noise.
+
+**Configuration:** `AGREEMENT_ALERT_THRESHOLD` and `AGREEMENT_ALERT_WINDOW` in `.env`. These are read at call time, so changes take effect without restarting the process.
+
+---
+
+## Rules Governance Cycle
+
+`--refine-rules` (Backlog #24) closes the feedback loop between agent behaviour and the rules document:
+
+```
+human_reviews  ──┐
+rag_audit       ──┼──▶ _gather_evidence() ──▶ Sonnet (claude-sonnet-4-6)
+tags.db        ──┘                             ──▶ list[proposals]
+                                                     │
+                                              _interactive_review()
+                                                     │
+                                              ┌──────┴───────────┐
+                                              ▼                  ▼
+                                         accept/edit         reject
+                                              │
+                                    rules.md updated
+                                    docs/rules_refinement_log.md appended
+```
+
+**Why Sonnet for this step?** The synthesis task — cross-referencing disagreement patterns, human override reasoning, and the current rules text to identify specific ambiguities — requires multi-step reasoning that Haiku is not optimised for. Sonnet is used only for this periodic review, not for the per-run classification.
+
+**Why a log file?** Every accepted amendment is appended to `docs/rules_refinement_log.md` with before/after text, rationale, date range reviewed, and approver ID. This file is committed to git alongside `rules.md`, making the full governance trail visible in PR diffs and commit history.
 
 ---
 
