@@ -139,10 +139,17 @@ class LLMDecision(BaseModel):
     narrative :
         Multi-sentence analyst narrative covering market trend, statistical
         health, period-on-period changes, data quality, and final verdict.
-        Written for a non-technical business audience.
+        Written for an internal analyst audience.
+    client_narrative :
+        3-5 sentence plain-English summary written for an external client
+        with no modelling background. Must avoid all technical terms
+        (metric names, sigma bands, condition numbers, RAG colour labels).
+        Covers what the model's performance looks like this week, whether
+        anything notable has changed, and what the client should be aware of.
     """
-    verdicts:  list[LLMCompanyVerdict]
-    narrative: str
+    verdicts:         list[LLMCompanyVerdict]
+    narrative:        str
+    client_narrative: str
 
 
 # ------------------------------------------------------------------
@@ -502,6 +509,9 @@ class ModellingAgent:
 
         print("\n── Analyst Narrative ──")
         print(decision.narrative)
+
+        print("\n── Client Summary ──")
+        print(decision.client_narrative)
         print(f"{'=' * 64}\n")
 
         # ── RAG audit log ────────────────────────────────────────────
@@ -620,6 +630,16 @@ _SYSTEM_PROMPT = textwrap.dedent("""\
       2. For each company assess all four conditions as true or false.
       3. Write a concise analyst narrative covering: market trend, statistical
          health, period-on-period changes, data quality, and final verdict.
+      4. Write a client_narrative: a 3-5 sentence plain-English summary for
+         an external client who has no modelling or data science background.
+         Rules for client_narrative:
+           - Do NOT mention metric names (wrmsle, wpse, input_data_share, etc.)
+           - Do NOT mention sigma, statistical ranges, or condition numbers
+           - Do NOT use RAG colour labels (green, red, yellow)
+           - DO describe what happened in business terms: whether the model's
+             performance was stable, whether anything changed notably this week,
+             and whether the client should be aware of anything going forward
+           - Cover all companies in one combined paragraph
 
     Apply the rules exactly as written. Do not invent new criteria.
     Be consistent and precise.
