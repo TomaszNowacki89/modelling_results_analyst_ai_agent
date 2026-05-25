@@ -219,7 +219,7 @@ traces.db  ───────────────────────
   Use to: debug a specific run, replay the exact LLM input, audit decisions
 ```
 
-Tags are generated **deterministically** (no LLM call) in `session_store._generate_tags()`. The summary is a cheap `gpt-4o-mini` call (150 tokens, temperature=0) summarising the session in 2–3 sentences.
+Tags are generated **deterministically** (no LLM call) in `session_store._generate_tags()`. The summary is a cheap `claude-haiku` call (150 tokens, temperature=0) summarising the session in 2–3 sentences.
 
 ---
 

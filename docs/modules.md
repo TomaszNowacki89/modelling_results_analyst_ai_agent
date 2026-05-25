@@ -515,7 +515,7 @@ Bundles all five observe-phase outputs into a single object passed through the l
 ### Class: `ModellingAgent`
 
 #### `__init__()`
-- Creates `OpenAI` client with `max_retries=3` (SDK handles exponential backoff).
+- Creates `Anthropic` client with `max_retries=3` (SDK handles exponential backoff).
 - Reads `rules.md` from disk once.
 - Creates a `SessionStore` (allocates a session ID).
 
@@ -641,7 +641,7 @@ Appends a row to `llm_calls` with the full prompt and response text, plus token 
 
 #### `finalize(state, llm_decision, client) → None`
 Two actions at end-of-run:
-1. Calls `_generate_summary()` — a cheap `gpt-4o-mini` call that summarises the session in 2–3 sentences (max 150 tokens, temperature=0).
+1. Calls `_generate_summary()` — a cheap `claude-haiku` call that summarises the session in 2–3 sentences (max 150 tokens, temperature=0).
 2. Calls `_generate_tags()` — deterministic, no LLM, produces keyword tags.
 
 Updates `sessions.status` to `"completed"` and writes the summary. Inserts all tags into `tags`.

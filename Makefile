@@ -1,23 +1,31 @@
-OS := $(shell uname -s)
-
 ifeq ($(OS),Windows_NT)
-    ACTIVATE = .venv\Scripts\activate
+    PYTHON = .venv\Scripts\python.exe
+    PIP    = .venv\Scripts\pip.exe
 else
-    ACTIVATE = . .venv/bin/activate
+    PYTHON = .venv/bin/python3
+    PIP    = .venv/bin/pip3
 endif
 
+.PHONY: init install install-dev freeze format test
+
 init:
-    python -m venv .venv
-    $(ACTIVATE) && pip install --upgrade pip && pip install -r requirements.txt
+	python -m venv .venv
+	$(PIP) install --upgrade pip
+	$(PIP) install -r requirements.txt
+	$(PIP) install -r requirements-dev.txt
 
 install:
-    $(ACTIVATE) && pip install -r requirements.txt
+	$(PIP) install -r requirements.txt
+
+install-dev:
+	$(PIP) install -r requirements-dev.txt
 
 freeze:
-    $(ACTIVATE) && pip freeze > requirements.txt
+	$(PIP) freeze > requirements.txt
 
 format:
-    $(ACTIVATE) && black src && isort src
+	$(PYTHON) -m black src
+	$(PYTHON) -m isort src
 
 test:
-    $(ACTIVATE) && pytest
+	$(PYTHON) -m pytest

@@ -599,9 +599,10 @@ def _generate_summary(session_id: str, state, llm_decision, client: anthropic.An
             lines.append(f"{v.company} failed conditions: {', '.join(failed)}")
 
     response = client.messages.create(
-        model      = _SUMMARY_MODEL,
-        max_tokens = _SUMMARY_TOKENS,
-        system     = _SUMMARY_SYSTEM,
-        messages   = [{"role": "user", "content": "\n".join(lines)}],
+        model       = _SUMMARY_MODEL,
+        max_tokens  = _SUMMARY_TOKENS,
+        temperature = 0,
+        system      = _SUMMARY_SYSTEM,
+        messages    = [{"role": "user", "content": "\n".join(lines)}],
     )
     return response.content[0].text.strip()
