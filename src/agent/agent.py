@@ -410,6 +410,7 @@ class ModellingAgent:
             response = self._client.messages.create(
                 model       = _MODEL,
                 max_tokens  = 4096,
+                temperature = 0,
                 system      = system_blocks,
                 tools       = [{
                     "name":         "submit_rag_decision",

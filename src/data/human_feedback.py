@@ -29,6 +29,7 @@ Table: ``human_reviews``
 """
 
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -221,6 +222,8 @@ def prompt_human_review(
     # without a linear scan for each LLM verdict.
     python_by_company = {v["company"]: v["color"] for v in python_verdicts}
 
+    review_start = time.monotonic()
+
     for verdict in llm_verdicts:
         company      = verdict["company"]
         llm_color    = verdict["color"]
@@ -270,4 +273,14 @@ def prompt_human_review(
         )
         print(f"  ✓ Saved — {company}: human={human_color.upper()}")
 
-    print("── Review complete ───────────────────────────────────────\n")
+    review_duration = round(time.monotonic() - review_start)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE sessions SET review_duration_seconds = ? WHERE session_id = ?",
+        (review_duration, session_id),
+    )
+    conn.commit()
+    conn.close()
+
+    mins, secs = divmod(review_duration, 60)
+    print(f"── Review complete — {mins}m {secs:02d}s  (KPI: analyst review time) ────\n")

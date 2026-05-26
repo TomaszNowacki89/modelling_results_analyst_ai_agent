@@ -62,12 +62,13 @@ CREATE INDEX IF NOT EXISTS idx_tags_tag     ON tags(tag);
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id  TEXT PRIMARY KEY,
-    started_at  TEXT NOT NULL,
-    ended_at    TEXT,
-    prod_period INTEGER,
-    status      TEXT DEFAULT 'running',
-    summary     TEXT
+    session_id              TEXT PRIMARY KEY,
+    started_at              TEXT NOT NULL,
+    ended_at                TEXT,
+    prod_period             INTEGER,
+    status                  TEXT DEFAULT 'running',
+    summary                 TEXT,
+    review_duration_seconds INTEGER
 );
 CREATE TABLE IF NOT EXISTS step_log (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -184,6 +185,18 @@ class SessionStore:
         _exec(TAGS_DB,    _TAGS_DDL)
         _exec(SESSION_DB, _SESSION_DDL)
         _exec(TRACES_DB,  _TRACES_DDL)
+
+        # Migration: add review_duration_seconds to existing databases that
+        # pre-date this column.  ALTER TABLE has no IF NOT EXISTS in SQLite,
+        # so we catch the OperationalError that fires when the column exists.
+        conn = sqlite3.connect(SESSION_DB)
+        try:
+            conn.execute("ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -599,9 +612,10 @@ def _generate_summary(session_id: str, state, llm_decision, client: anthropic.An
             lines.append(f"{v.company} failed conditions: {', '.join(failed)}")
 
     response = client.messages.create(
-        model      = _SUMMARY_MODEL,
-        max_tokens = _SUMMARY_TOKENS,
-        system     = _SUMMARY_SYSTEM,
-        messages   = [{"role": "user", "content": "\n".join(lines)}],
+        model       = _SUMMARY_MODEL,
+        max_tokens  = _SUMMARY_TOKENS,
+        temperature = 0,
+        system      = _SUMMARY_SYSTEM,
+        messages    = [{"role": "user", "content": "\n".join(lines)}],
     )
     return response.content[0].text.strip()
