@@ -58,6 +58,12 @@ _MODEL      = "claude-haiku-4-5-20251001"
 # Retries on schema-validation failure before raising.
 _LLM_RETRIES = 3
 
+# Approximate token pricing for _MODEL (USD per million tokens).
+# Verify current rates at console.anthropic.com/billing before quoting costs.
+_COST_INPUT_PER_MTOK      = 0.80
+_COST_OUTPUT_PER_MTOK     = 4.00
+_COST_CACHE_READ_PER_MTOK = 0.08   # cache-read tokens are billed at ~10% of input rate
+
 # Path to the business rules document that the LLM reads every run.
 # Storing rules in Markdown (rather than hard-coding in the prompt) makes
 # them editable by non-engineers without touching Python source.
@@ -180,12 +186,13 @@ class AgentState:
     llm_decision :
         Populated by ``think()``; ``None`` until then.
     """
-    data:        ProductionData
-    stats:       StatisticalAssessment
-    changes:     PeriodChangeAssessment
-    trend:       MarketTrendAssessment
-    python_rag:  RAGAssessment
+    data:         ProductionData
+    stats:        StatisticalAssessment
+    changes:      PeriodChangeAssessment
+    trend:        MarketTrendAssessment
+    python_rag:   RAGAssessment
     llm_decision: LLMDecision = field(default=None)
+    run_cost_usd: float        = field(default=0.0)
 
 
 # ------------------------------------------------------------------
@@ -437,7 +444,23 @@ class ModellingAgent:
 
         duration_ms = int((time.monotonic() - t) * 1000)
 
-        usage        = response.usage
+        usage            = response.usage
+        cache_read_tok   = getattr(usage, "cache_read_input_tokens", 0) or 0
+        regular_in_tok   = max(0, usage.input_tokens - cache_read_tok)
+        call_cost        = (
+            regular_in_tok * _COST_INPUT_PER_MTOK      / 1_000_000
+            + usage.output_tokens * _COST_OUTPUT_PER_MTOK  / 1_000_000
+            + cache_read_tok      * _COST_CACHE_READ_PER_MTOK / 1_000_000
+        )
+        state.run_cost_usd += call_cost
+
+        spend_cap = os.getenv("ANTHROPIC_SPEND_CAP_USD")
+        if spend_cap and state.run_cost_usd > float(spend_cap):
+            print(
+                f"[WARNING] Estimated run cost ${state.run_cost_usd:.4f} exceeds "
+                f"ANTHROPIC_SPEND_CAP_USD=${spend_cap}"
+            )
+
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 
         # Tier 2: note which colours were assigned and how many tokens were used.
@@ -513,6 +536,8 @@ class ModellingAgent:
 
         print("\n── Client Summary ──")
         print(decision.client_narrative)
+
+        print(f"\n── Cost estimate: ${state.run_cost_usd:.4f} USD ──")
         print(f"{'=' * 64}\n")
 
         # ── RAG audit log ────────────────────────────────────────────
@@ -576,7 +601,7 @@ class ModellingAgent:
 
         # Finalize: generate an LLM summary sentence and write keyword tags.
         # This is intentionally the last step so it captures the full session.
-        self._store.finalize(state, decision, self._client)
+        self._store.finalize(state, decision, self._client, estimated_cost_usd=state.run_cost_usd)
 
         # ── Agreement-rate alerting (Backlog #21) ─────────────────────────
         # Check whether LLM/Python agreement has declined over the recent

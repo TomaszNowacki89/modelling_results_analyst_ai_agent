@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     prod_period             INTEGER,
     status                  TEXT DEFAULT 'running',
     summary                 TEXT,
-    review_duration_seconds INTEGER
+    review_duration_seconds INTEGER,
+    estimated_cost_usd      REAL
 );
 CREATE TABLE IF NOT EXISTS step_log (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,13 +191,16 @@ class SessionStore:
         # pre-date this column.  ALTER TABLE has no IF NOT EXISTS in SQLite,
         # so we catch the OperationalError that fires when the column exists.
         conn = sqlite3.connect(SESSION_DB)
-        try:
-            conn.execute("ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-        finally:
-            conn.close()
+        for migration in (
+            "ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER",
+            "ALTER TABLE sessions ADD COLUMN estimated_cost_usd REAL",
+        ):
+            try:
+                conn.execute(migration)
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists
+        conn.close()
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -237,7 +241,7 @@ class SessionStore:
         conn.close()
         return self.session_id
 
-    def finalize(self, state, llm_decision, client: anthropic.Anthropic) -> None:
+    def finalize(self, state, llm_decision, client: anthropic.Anthropic, estimated_cost_usd: float = 0.0) -> None:
         """Generate an LLM summary and deterministic tags, then close the session.
 
         This is always the last call in the agent lifecycle.  It:
@@ -264,8 +268,8 @@ class SessionStore:
         # ── Update session row ───────────────────────────────────────
         conn = sqlite3.connect(SESSION_DB)
         conn.execute(
-            "UPDATE sessions SET ended_at=?, status=?, summary=? WHERE session_id=?",
-            (now, "completed", summary, self.session_id),
+            "UPDATE sessions SET ended_at=?, status=?, summary=?, estimated_cost_usd=? WHERE session_id=?",
+            (now, "completed", summary, estimated_cost_usd, self.session_id),
         )
         conn.commit()
         conn.close()
