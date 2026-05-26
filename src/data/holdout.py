@@ -61,8 +61,13 @@ def save_holdout_label(
                 notes, labelled_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                period, company, analyst_color,
-                int(condition_1), int(condition_2), int(condition_3), int(condition_4),
+                period,
+                company,
+                analyst_color,
+                int(condition_1),
+                int(condition_2),
+                int(condition_3),
+                int(condition_4),
                 notes or None,
                 datetime.now(timezone.utc).isoformat(),
             ),

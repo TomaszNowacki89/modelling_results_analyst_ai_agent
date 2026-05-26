@@ -5,8 +5,6 @@ Covers within-year offsets, backward/forward year-boundary crossings,
 53-week year handling, and large multi-week offsets.
 """
 
-import pytest
-
 from data.db_fetcher import _offset_period
 
 

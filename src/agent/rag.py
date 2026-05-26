@@ -39,7 +39,12 @@ from enum import Enum
 from pydantic import BaseModel
 
 from data.change import ChangeCategory, PeriodChangeAssessment
-from data.stats import CompanyAssessment, Direction, RangeCategory, StatisticalAssessment
+from data.stats import (
+    CompanyAssessment,
+    Direction,
+    RangeCategory,
+    StatisticalAssessment,
+)
 from data.trend import MarketTrendAssessment
 
 # ── Thresholds for Condition 4 (input_data_share context) ──────────────────
@@ -47,7 +52,7 @@ from data.trend import MarketTrendAssessment
 # in error metrics are expected and acceptable.
 # When it is low the model is data-starved → negative deviations are expected.
 _DATA_SHARE_HIGH = 0.75
-_DATA_SHARE_LOW  = 0.35
+_DATA_SHARE_LOW = 0.35
 
 # toys_sold is a *business output* (how many units the model predicted), not
 # a *quality signal*.  We deliberately exclude it from Condition 1 because a
@@ -66,10 +71,11 @@ class RAGColor(str, Enum):
     serialise as plain strings in JSON without a custom encoder — critical
     for Pydantic models that are stored as JSON in SQLite.
     """
-    green          = "green"
-    yellow         = "yellow"
+
+    green = "green"
+    yellow = "yellow"
     special_yellow = "special_yellow"
-    red            = "red"
+    red = "red"
 
 
 class ConditionStatus(BaseModel):
@@ -83,7 +89,8 @@ class ConditionStatus(BaseModel):
         Human-readable sentence explaining why the condition passed or failed.
         Used verbatim in the terminal report and audit log.
     """
-    met:    bool
+
+    met: bool
     reason: str
 
 
@@ -111,15 +118,16 @@ class RAGResult(BaseModel):
     justification :
         One-sentence reason for the colour.
     """
-    company:                   str
-    prod_period:               int
-    stat_range_condition:      ConditionStatus
-    market_trend_condition:    ConditionStatus
+
+    company: str
+    prod_period: int
+    stat_range_condition: ConditionStatus
+    market_trend_condition: ConditionStatus
     relative_change_condition: ConditionStatus
-    data_share_condition:      ConditionStatus
-    conditions_not_met:        int
-    color:                     RAGColor
-    justification:             str
+    data_share_condition: ConditionStatus
+    conditions_not_met: int
+    color: RAGColor
+    justification: str
 
 
 class RAGAssessment(BaseModel):
@@ -132,13 +140,15 @@ class RAGAssessment(BaseModel):
     results :
         One ``RAGResult`` per company.
     """
+
     prod_period: int
-    results:     list[RAGResult]
+    results: list[RAGResult]
 
 
 # ---------------------------------------------------------------------------
 # Condition evaluators
 # ---------------------------------------------------------------------------
+
 
 def _condition1_and_4(
     company_stats: CompanyAssessment,
@@ -186,9 +196,9 @@ def _condition1_and_4(
     data_share = company_stats.input_data_share.value
 
     # ── Step 1: bucket quality metrics by range category and direction ──
-    range2_positive = []   # range_2, value above historical mean
-    range2_negative = []   # range_2, value below historical mean
-    outside_metrics = []   # beyond 2σ — unconditionally bad
+    range2_positive = []  # range_2, value above historical mean
+    range2_negative = []  # range_2, value below historical mean
+    outside_metrics = []  # beyond 2σ — unconditionally bad
 
     for name in _QUALITY_METRICS:
         assessment = getattr(company_stats, name)
@@ -203,7 +213,9 @@ def _condition1_and_4(
     # ── Step 2: Condition 4 ─────────────────────────────────────────────
     if not range2_positive and not range2_negative:
         # No range_2 deviations at all → data share context is irrelevant.
-        c4 = ConditionStatus(met=True, reason="No range_2 deviations; data share context not required.")
+        c4 = ConditionStatus(
+            met=True, reason="No range_2 deviations; data share context not required."
+        )
 
     elif range2_positive and data_share >= _DATA_SHARE_HIGH:
         # High data share week → model had more records to learn from →
@@ -211,7 +223,7 @@ def _condition1_and_4(
         c4 = ConditionStatus(
             met=True,
             reason=f"input_data_share={data_share:.3f} (≥{_DATA_SHARE_HIGH}) justifies "
-                   f"range_2 positive deviations on: {', '.join(range2_positive)}.",
+            f"range_2 positive deviations on: {', '.join(range2_positive)}.",
         )
 
     elif range2_negative and not range2_positive and data_share <= _DATA_SHARE_LOW:
@@ -221,7 +233,7 @@ def _condition1_and_4(
         c4 = ConditionStatus(
             met=True,
             reason=f"input_data_share={data_share:.3f} (≤{_DATA_SHARE_LOW}) justifies "
-                   f"range_2 negative deviations on: {', '.join(range2_negative)}.",
+            f"range_2 negative deviations on: {', '.join(range2_negative)}.",
         )
 
     else:
@@ -253,7 +265,7 @@ def _condition1_and_4(
         # range_2 deviations exist but data share context justifies them.
         c1 = ConditionStatus(
             met=True,
-            reason=f"range_2 deviations present but justified by data share context (Condition 4).",
+            reason="range_2 deviations present but justified by data share context (Condition 4).",
         )
     else:
         # range_2 deviations without justification → C1 fails.
@@ -266,7 +278,9 @@ def _condition1_and_4(
     return c1, c4
 
 
-def _condition2(verdict: str, modelling_change: float, market_change: float) -> ConditionStatus:
+def _condition2(
+    verdict: str, modelling_change: float, market_change: float
+) -> ConditionStatus:
     """Evaluate Condition 2: does the model's direction match the UK market?
 
     The ``verdict`` string comes from ``trend.py``'s ``_verdict()`` function
@@ -376,10 +390,10 @@ def _condition3(
 # The type alias is used only in the _condition3 signature above.
 from data.change import CompanyChange as CompanyChangeType  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # Colour assignment
 # ---------------------------------------------------------------------------
+
 
 def _assign_color(
     c1: ConditionStatus,
@@ -433,7 +447,10 @@ def _assign_color(
         # Detecting it via substring search avoids threading an extra boolean
         # through the call stack — the reason IS the signal here.
         if not c3.met and "Green override applies" in c3.reason:
-            return RAGColor.green, "Large relative change present but green override applies — all other conditions very well met."
+            return (
+                RAGColor.green,
+                "Large relative change present but green override applies — all other conditions very well met.",
+            )
         return RAGColor.green, f"One minor condition not met: {not_met[0].reason}"
 
     if n == 2:
@@ -448,7 +465,10 @@ def _assign_color(
                 RAGColor.special_yellow,
                 "Market trend is aligned but statistical range, relative change, and/or data share conditions not met.",
             )
-        return RAGColor.red, "Three or more conditions not met including market trend alignment."
+        return (
+            RAGColor.red,
+            "Three or more conditions not met including market trend alignment.",
+        )
 
     # n == 4: every condition failed.
     return RAGColor.red, "All four conditions not met."
@@ -457,6 +477,7 @@ def _assign_color(
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def compute_rag(
     stats: StatisticalAssessment,
@@ -501,7 +522,7 @@ def compute_rag(
     # per-company loop.  stats.assessments drives the iteration, so we
     # validate that changes and trend also have data for every company.
     changes_by_company = {c.company: c for c in changes.assessments}
-    trend_by_company   = {r.company: r for r in trend.results}
+    trend_by_company = {r.company: r for r in trend.results}
 
     for company_stats in stats.assessments:
         company = company_stats.company
@@ -515,7 +536,7 @@ def compute_rag(
             )
 
         company_change = changes_by_company[company]
-        company_trend  = trend_by_company[company]
+        company_trend = trend_by_company[company]
 
         # C1 and C4 are evaluated together because C4 modifies C1's outcome.
         c1, c4 = _condition1_and_4(company_stats)
@@ -532,18 +553,20 @@ def compute_rag(
 
         color, justification = _assign_color(c1, c2, c3, c4)
 
-        results.append(RAGResult(
-            company                    = company,
-            prod_period                = stats.prod_period,
-            stat_range_condition       = c1,
-            market_trend_condition     = c2,
-            relative_change_condition  = c3,
-            data_share_condition       = c4,
-            # Recount from the evaluated objects rather than trusting a cached
-            # value — avoids drift if the conditions are modified above.
-            conditions_not_met         = sum(1 for c in (c1, c2, c3, c4) if not c.met),
-            color                      = color,
-            justification              = justification,
-        ))
+        results.append(
+            RAGResult(
+                company=company,
+                prod_period=stats.prod_period,
+                stat_range_condition=c1,
+                market_trend_condition=c2,
+                relative_change_condition=c3,
+                data_share_condition=c4,
+                # Recount from the evaluated objects rather than trusting a cached
+                # value — avoids drift if the conditions are modified above.
+                conditions_not_met=sum(1 for c in (c1, c2, c3, c4) if not c.met),
+                color=color,
+                justification=justification,
+            )
+        )
 
     return RAGAssessment(prod_period=stats.prod_period, results=results)

@@ -9,17 +9,22 @@ test names describe the specific scenario being exercised.
 import pytest
 
 from agent.rag import (
-    RAGColor,
-    ConditionStatus,
     _DATA_SHARE_HIGH,
     _DATA_SHARE_LOW,
+    ConditionStatus,
+    RAGColor,
     _assign_color,
     _condition1_and_4,
     _condition2,
     _condition3,
     compute_rag,
 )
-from data.change import ChangeCategory, CompanyChange, MetricChange, PeriodChangeAssessment
+from data.change import (
+    ChangeCategory,
+    CompanyChange,
+    MetricChange,
+    PeriodChangeAssessment,
+)
 from data.stats import (
     CompanyAssessment,
     Direction,
@@ -32,6 +37,7 @@ from data.trend import CompanyTrendResult, MarketTrendAssessment, TrendVerdict
 # ---------------------------------------------------------------------------
 # Shared fixture builders
 # ---------------------------------------------------------------------------
+
 
 def _metric(
     value: float = 0.12,
@@ -63,11 +69,11 @@ def _company_stats(
     to override individual metrics.
     """
     metrics = {
-        "toys_sold":        _metric(value=160.0, mean=160.0),
-        "wrmsle":           _metric(),
+        "toys_sold": _metric(value=160.0, mean=160.0),
+        "wrmsle": _metric(),
         "input_data_share": _metric(value=data_share, mean=0.90),
-        "wpse":             _metric(value=0.01, mean=0.01),
-        "wpse_total":       _metric(value=0.01, mean=0.01),
+        "wpse": _metric(value=0.01, mean=0.01),
+        "wpse_total": _metric(value=0.01, mean=0.01),
     }
     metrics.update(metric_overrides)
     return CompanyAssessment(company="TestCo", period=2501, **metrics)
@@ -82,11 +88,11 @@ def _mc(cat: ChangeCategory = ChangeCategory.small, rel: float = 5.0) -> MetricC
 def _company_change(**metric_overrides) -> CompanyChange:
     """CompanyChange with all metrics as small changes by default."""
     metrics = {
-        "toys_sold":        _mc(),
-        "wrmsle":           _mc(),
+        "toys_sold": _mc(),
+        "wrmsle": _mc(),
         "input_data_share": _mc(),
-        "wpse":             _mc(),
-        "wpse_total":       _mc(),
+        "wpse": _mc(),
+        "wpse_total": _mc(),
     }
     metrics.update(metric_overrides)
     return CompanyChange(company="TestCo", period=2501, **metrics)
@@ -103,6 +109,7 @@ def _fail() -> ConditionStatus:
 # ---------------------------------------------------------------------------
 # _condition1_and_4
 # ---------------------------------------------------------------------------
+
 
 class TestCondition1And4:
 
@@ -180,6 +187,7 @@ class TestCondition1And4:
 # _condition2
 # ---------------------------------------------------------------------------
 
+
 class TestCondition2:
 
     def test_follows_is_met(self):
@@ -198,6 +206,7 @@ class TestCondition2:
 # _condition3
 # ---------------------------------------------------------------------------
 
+
 class TestCondition3:
 
     def test_no_large_changes_met(self):
@@ -206,7 +215,9 @@ class TestCondition3:
     def test_large_change_all_else_clean_green_override(self):
         c3 = _condition3(
             _company_change(wrmsle=_mc(ChangeCategory.large_positive, 80.0)),
-            c1_met=True, c2_met=True, c4_met=True,
+            c1_met=True,
+            c2_met=True,
+            c4_met=True,
         )
         assert not c3.met
         assert "Green override applies" in c3.reason
@@ -214,7 +225,9 @@ class TestCondition3:
     def test_large_change_c1_fails_no_override(self):
         c3 = _condition3(
             _company_change(wrmsle=_mc(ChangeCategory.large_positive, 80.0)),
-            c1_met=False, c2_met=True, c4_met=True,
+            c1_met=False,
+            c2_met=True,
+            c4_met=True,
         )
         assert not c3.met
         assert "Green override applies" not in c3.reason
@@ -222,7 +235,9 @@ class TestCondition3:
     def test_large_change_c2_fails_no_override(self):
         c3 = _condition3(
             _company_change(wrmsle=_mc(ChangeCategory.large_positive, 80.0)),
-            c1_met=True, c2_met=False, c4_met=True,
+            c1_met=True,
+            c2_met=False,
+            c4_met=True,
         )
         assert not c3.met
         assert "Green override applies" not in c3.reason
@@ -230,7 +245,9 @@ class TestCondition3:
     def test_toys_sold_large_change_triggers_failure(self):
         c3 = _condition3(
             _company_change(toys_sold=_mc(ChangeCategory.large_positive, 120.0)),
-            c1_met=True, c2_met=True, c4_met=True,
+            c1_met=True,
+            c2_met=True,
+            c4_met=True,
         )
         assert not c3.met
         assert "toys_sold" in c3.reason
@@ -239,7 +256,9 @@ class TestCondition3:
         # considerable_positive is below the large threshold — C3 should pass
         c3 = _condition3(
             _company_change(wrmsle=_mc(ChangeCategory.considerable_positive, 40.0)),
-            c1_met=True, c2_met=True, c4_met=True,
+            c1_met=True,
+            c2_met=True,
+            c4_met=True,
         )
         assert c3.met
 
@@ -247,6 +266,7 @@ class TestCondition3:
 # ---------------------------------------------------------------------------
 # _assign_color
 # ---------------------------------------------------------------------------
+
 
 class TestAssignColor:
 
@@ -293,28 +313,49 @@ class TestAssignColor:
 # compute_rag (integration)
 # ---------------------------------------------------------------------------
 
+
 def _full_stats(company: str = "TestCo", period: int = 2501) -> StatisticalAssessment:
     return StatisticalAssessment(
         weeks_analysed=26,
         prod_period=period,
-        assessments=[_company_stats()._copy() if False else
-                     CompanyAssessment(
-                         company=company, period=period,
-                         toys_sold=_metric(value=160.0, mean=160.0),
-                         wrmsle=_metric(), input_data_share=_metric(value=0.90),
-                         wpse=_metric(value=0.01, mean=0.01),
-                         wpse_total=_metric(value=0.01, mean=0.01),
-                     )],
+        assessments=[
+            (
+                _company_stats()._copy()
+                if False
+                else CompanyAssessment(
+                    company=company,
+                    period=period,
+                    toys_sold=_metric(value=160.0, mean=160.0),
+                    wrmsle=_metric(),
+                    input_data_share=_metric(value=0.90),
+                    wpse=_metric(value=0.01, mean=0.01),
+                    wpse_total=_metric(value=0.01, mean=0.01),
+                )
+            )
+        ],
     )
 
 
-def _full_changes(company: str = "TestCo", period: int = 2501) -> PeriodChangeAssessment:
+def _full_changes(
+    company: str = "TestCo", period: int = 2501
+) -> PeriodChangeAssessment:
     return PeriodChangeAssessment(
         prod_period=period,
-        assessments=[_company_change()._copy() if False else
-                     CompanyChange(company=company, period=period,
-                                   toys_sold=_mc(), wrmsle=_mc(),
-                                   input_data_share=_mc(), wpse=_mc(), wpse_total=_mc())],
+        assessments=[
+            (
+                _company_change()._copy()
+                if False
+                else CompanyChange(
+                    company=company,
+                    period=period,
+                    toys_sold=_mc(),
+                    wrmsle=_mc(),
+                    input_data_share=_mc(),
+                    wpse=_mc(),
+                    wpse_total=_mc(),
+                )
+            )
+        ],
     )
 
 
@@ -326,12 +367,14 @@ def _full_trend(
     return MarketTrendAssessment(
         prod_period=period,
         market_change_pct=5.0,
-        results=[CompanyTrendResult(
-            company=company,
-            modelling_change_pct=5.0,
-            market_change_pct=5.0,
-            verdict=verdict,
-        )],
+        results=[
+            CompanyTrendResult(
+                company=company,
+                modelling_change_pct=5.0,
+                market_change_pct=5.0,
+                verdict=verdict,
+            )
+        ],
     )
 
 
@@ -347,34 +390,40 @@ class TestComputeRag:
     def test_single_c2_failure_is_still_green(self):
         # One condition not met → GREEN by the colour matrix (any single failure is minor)
         rag = compute_rag(
-            _full_stats(), _full_changes(),
+            _full_stats(),
+            _full_changes(),
             _full_trend(verdict=TrendVerdict.not_follows),
         )
         assert rag.results[0].color == RAGColor.green
         assert rag.results[0].conditions_not_met == 1
 
     def test_missing_company_in_changes_raises_key_error(self):
-        stats   = _full_stats("CompanyA")
+        stats = _full_stats("CompanyA")
         changes = _full_changes("CompanyB")
-        trend   = _full_trend("CompanyA")
+        trend = _full_trend("CompanyA")
         with pytest.raises(KeyError, match="CompanyA"):
             compute_rag(stats, changes, trend)
 
     def test_missing_company_in_trend_raises_key_error(self):
-        stats   = _full_stats("CompanyA")
+        stats = _full_stats("CompanyA")
         changes = _full_changes("CompanyA")
-        trend   = _full_trend("CompanyB")
+        trend = _full_trend("CompanyB")
         with pytest.raises(KeyError, match="CompanyA"):
             compute_rag(stats, changes, trend)
 
     def test_prod_period_propagated_to_results(self):
-        rag = compute_rag(_full_stats(period=2525), _full_changes(period=2525), _full_trend(period=2525))
+        rag = compute_rag(
+            _full_stats(period=2525),
+            _full_changes(period=2525),
+            _full_trend(period=2525),
+        )
         assert rag.prod_period == 2525
         assert rag.results[0].prod_period == 2525
 
     def test_conditions_not_met_count_is_correct(self):
         rag = compute_rag(
-            _full_stats(), _full_changes(),
+            _full_stats(),
+            _full_changes(),
             _full_trend(verdict=TrendVerdict.not_follows),
         )
         # Only C2 fails → conditions_not_met == 1

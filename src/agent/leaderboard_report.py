@@ -22,14 +22,14 @@ from data.leaderboard import Leaderboard, fetch_leaderboard
 # Emoji symbols mapped from the RAG colour string stored in the database.
 # Keeps display logic centralised so changing a symbol only touches this dict.
 _SYMBOL = {
-    "green":          "🟢 GREEN",
-    "yellow":         "🟡 YELLOW",
+    "green": "🟢 GREEN",
+    "yellow": "🟡 YELLOW",
     "special_yellow": "🟡 SPECIAL YELLOW",
-    "red":            "🔴 RED",
+    "red": "🔴 RED",
 }
 
 # Fixed display width for all section dividers.
-_W   = 64
+_W = 64
 _DIV = "─" * _W
 
 
@@ -64,7 +64,9 @@ def _bar(pct: float, width: int = 20) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def _agreement_line(label: str, rate: float | None, agreed: int | None, total: int | None) -> str:
+def _agreement_line(
+    label: str, rate: float | None, agreed: int | None, total: int | None
+) -> str:
     """Format a single agreement-rate row for display.
 
     When ``rate`` is ``None`` (no data yet), a placeholder message is shown
@@ -122,7 +124,7 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
         lb = fetch_leaderboard()
 
     print(f"\n{'=' * _W}")
-    print(f"  MLOps Leaderboard — Modelling Results Agent")
+    print("  MLOps Leaderboard — Modelling Results Agent")
     # Trim the ISO timestamp to seconds (drop microseconds) and replace the
     # 'T' separator with a space for readability: "2025-06-01T12:34:56.789" → "2025-06-01 12:34:56"
     print(f"  Generated : {lb.generated_at[:19].replace('T', ' ')} UTC")
@@ -142,14 +144,29 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     print("\n  Colour distribution:")
     for cc in lb.colour_distribution:
         symbol = _SYMBOL.get(cc.color, cc.color.upper())
-        bar    = _bar(cc.pct)
+        bar = _bar(cc.pct)
         print(f"    {symbol:<18}  {cc.count:>4}  ({cc.pct:>5.1f}%)  {bar}")
 
     print("\n  Agreement rates:")
     a = lb.agreement
-    print(_agreement_line("LLM / Python",   a.llm_python_rate, a.llm_python_agreed,  a.llm_python_total))
-    print(_agreement_line("Human / LLM",    a.human_llm_rate,  a.human_llm_agreed,   a.human_llm_total))
-    print(_agreement_line("Human / Python", a.human_python_rate, a.human_python_agreed, a.human_python_total))
+    print(
+        _agreement_line(
+            "LLM / Python", a.llm_python_rate, a.llm_python_agreed, a.llm_python_total
+        )
+    )
+    print(
+        _agreement_line(
+            "Human / LLM", a.human_llm_rate, a.human_llm_agreed, a.human_llm_total
+        )
+    )
+    print(
+        _agreement_line(
+            "Human / Python",
+            a.human_python_rate,
+            a.human_python_agreed,
+            a.human_python_total,
+        )
+    )
 
     # ── Level 2: Per-Colour Detail ───────────────────────────────────
     print(f"\n── L2  Per-Colour Detail  {_DIV[24:]}")
@@ -170,7 +187,9 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
                 cond_str = "  |  ".join(f"{c.condition} {c.rate:.0f}%" for c in top)
                 print(f"    Top failed conditions: {cond_str}")
         if cl.recent_prod_periods:
-            print(f"    Recent periods       : {', '.join(str(p) for p in cl.recent_prod_periods)}")
+            print(
+                f"    Recent periods       : {', '.join(str(p) for p in cl.recent_prod_periods)}"
+            )
         if cl.top_tags:
             print(f"    Common tags          : {', '.join(cl.top_tags[:4])}")
 
@@ -179,23 +198,31 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
     q = lb.agent_quality
     # "Stricter" = LLM assigned a worse colour (higher rank in the severity
     # order green < yellow < special_yellow < red) than Python did.
-    print(f"\n  LLM stricter than Python : {q.llm_stricter_than_python} sessions "
-          f"(LLM assigned a worse colour)")
-    print(f"  LLM looser than Python   : {q.llm_looser_than_python} sessions "
-          f"(LLM assigned a better colour)")
+    print(
+        f"\n  LLM stricter than Python : {q.llm_stricter_than_python} sessions "
+        f"(LLM assigned a worse colour)"
+    )
+    print(
+        f"  LLM looser than Python   : {q.llm_looser_than_python} sessions "
+        f"(LLM assigned a better colour)"
+    )
     print("\n  Overall condition failure rates:")
     for cf in q.condition_failure_rates:
         bar = _bar(cf.rate, width=15)
-        print(f"    {cf.condition:<26}  {cf.rate:>5.1f}%  {bar}  ({cf.failures} failures)")
+        print(
+            f"    {cf.condition:<26}  {cf.rate:>5.1f}%  {bar}  ({cf.failures} failures)"
+        )
 
     # ── Level 4: Human Validation ────────────────────────────────────
     print(f"\n── L4  Human Validation (ground-ish truth)  {_DIV[42:]}")
     hv = lb.human_validation
-    print(f"\n  Sessions reviewed : {hv.sessions_reviewed} / {hv.total_sessions} "
-          f"({hv.review_coverage_pct:.1f}%)")
+    print(
+        f"\n  Sessions reviewed : {hv.sessions_reviewed} / {hv.total_sessions} "
+        f"({hv.review_coverage_pct:.1f}%)"
+    )
     # Pass None for agreed/total here because the leaderboard HumanValidation
     # model only carries the rate (not the raw counts) for the L4 lines.
-    print(_agreement_line("Human / LLM",    hv.human_llm_rate,    None, None).rstrip())
+    print(_agreement_line("Human / LLM", hv.human_llm_rate, None, None).rstrip())
     print(_agreement_line("Human / Python", hv.human_python_rate, None, None).rstrip())
 
     if hv.avg_confidence is not None:
@@ -207,7 +234,7 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
             # Inline import inside the loop is intentional: _SYMBOL is already
             # imported at module level; the local names just alias it for brevity.
             from_sym = _SYMBOL.get(ov.from_color, ov.from_color)
-            to_sym   = _SYMBOL.get(ov.to_color,   ov.to_color)
+            to_sym = _SYMBOL.get(ov.to_color, ov.to_color)
             print(f"    {from_sym}  →  {to_sym}  :  {ov.count}×")
     else:
         print("\n  No human overrides recorded yet.")

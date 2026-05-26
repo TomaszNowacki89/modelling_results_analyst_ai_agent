@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import anthropic
+from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 import config
@@ -49,7 +50,6 @@ from data.rag_audit import check_agreement_alert, log_rag_run
 from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
-from dotenv import load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
@@ -61,16 +61,17 @@ _RULES_PATH = Path(__file__).parent / "rules.md"
 
 # Display symbols for each RAG colour used when printing to the terminal.
 _RAG_SYMBOL = {
-    RAGColor.green:          "🟢 GREEN",
-    RAGColor.yellow:         "🟡 YELLOW",
+    RAGColor.green: "🟢 GREEN",
+    RAGColor.yellow: "🟡 YELLOW",
     RAGColor.special_yellow: "🟡 SPECIAL YELLOW",
-    RAGColor.red:            "🔴 RED",
+    RAGColor.red: "🔴 RED",
 }
 
 
 # ------------------------------------------------------------------
 # Structured output models for the LLM decision
 # ------------------------------------------------------------------
+
 
 class LLMConditions(BaseModel):
     """Boolean flags for each of the four RAG conditions, as assessed by the LLM.
@@ -94,10 +95,11 @@ class LLMConditions(BaseModel):
         True if the input_data_share value provides valid context for any
         range_2 deviations found in Condition 1.
     """
-    condition_1_stat_range_met:       bool
-    condition_2_market_trend_met:     bool
-    condition_3_relative_change_met:  bool
-    condition_4_data_share_met:       bool
+
+    condition_1_stat_range_met: bool
+    condition_2_market_trend_met: bool
+    condition_3_relative_change_met: bool
+    condition_4_data_share_met: bool
 
 
 class LLMCompanyVerdict(BaseModel):
@@ -114,9 +116,10 @@ class LLMCompanyVerdict(BaseModel):
     justification :
         One-sentence plain-English explanation of the colour decision.
     """
-    company:      str
-    conditions:   LLMConditions
-    color:        RAGColor
+
+    company: str
+    conditions: LLMConditions
+    color: RAGColor
     justification: str
 
 
@@ -138,14 +141,16 @@ class LLMDecision(BaseModel):
         Covers what the model's performance looks like this week, whether
         anything notable has changed, and what the client should be aware of.
     """
-    verdicts:         list[LLMCompanyVerdict]
-    narrative:        str
+
+    verdicts: list[LLMCompanyVerdict]
+    narrative: str
     client_narrative: str
 
 
 # ------------------------------------------------------------------
 # Agent state
 # ------------------------------------------------------------------
+
 
 @dataclass
 class AgentState:
@@ -171,18 +176,20 @@ class AgentState:
     llm_decision :
         Populated by ``think()``; ``None`` until then.
     """
-    data:         ProductionData
-    stats:        StatisticalAssessment
-    changes:      PeriodChangeAssessment
-    trend:        MarketTrendAssessment
-    python_rag:   RAGAssessment
+
+    data: ProductionData
+    stats: StatisticalAssessment
+    changes: PeriodChangeAssessment
+    trend: MarketTrendAssessment
+    python_rag: RAGAssessment
     llm_decision: LLMDecision = field(default=None)
-    run_cost_usd: float        = field(default=0.0)
+    run_cost_usd: float = field(default=0.0)
 
 
 # ------------------------------------------------------------------
 # Agent
 # ------------------------------------------------------------------
+
 
 class ModellingAgent:
     """Observe → Think → Act agent for weekly modelling results review.
@@ -218,15 +225,17 @@ class ModellingAgent:
             If the ``ANTHROPIC_API_KEY`` environment variable is not set.
         """
         self._dry_run = dry_run
-        self._client  = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3)
+        self._client = anthropic.Anthropic(
+            api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3
+        )
 
         # Read the entire rules document into memory once at startup so
         # every call to think() uses the same snapshot for the session.
-        self._rules  = _RULES_PATH.read_text(encoding="utf-8")
+        self._rules = _RULES_PATH.read_text(encoding="utf-8")
 
         # SessionStore sets up all three SQLite databases (creating tables
         # if they don't exist) and generates the 12-char hex session_id.
-        self._store  = SessionStore()
+        self._store = SessionStore()
 
         # Load recent analyst overrides once at startup so every think() call
         # in this session uses the same few-shot calibration snapshot.
@@ -280,12 +289,14 @@ class ModellingAgent:
         # Capture ISO timestamp before the work starts so the step_log
         # duration reflects wall-clock time including DB I/O.
         t0 = _now()
-        t  = time.monotonic()
+        t = time.monotonic()
 
-        data       = fetch_production_data(prod_period=period)
-        stats      = fetch_statistical_assessment(weeks=config.STAT_WEEKS, prod_period=period)
-        changes    = compute_period_change(data)
-        trend      = compute_market_trend(data)
+        data = fetch_production_data(prod_period=period)
+        stats = fetch_statistical_assessment(
+            weeks=config.STAT_WEEKS, prod_period=period
+        )
+        changes = compute_period_change(data)
+        trend = compute_market_trend(data)
         python_rag = compute_rag(stats, changes, trend)
 
         duration_ms = int((time.monotonic() - t) * 1000)
@@ -307,24 +318,33 @@ class ModellingAgent:
         if not self._dry_run:
             # Tier 2 log: lightweight one-line summary for quick querying.
             self._store.log_step(
-                "observe", t0,
+                "observe",
+                t0,
                 f"Fetched data for period {prod_period}. Companies: {companies}.",
             )
             # Tier 3 log: full I/O payload for debugging and audit.
             self._store.log_trace(
                 "observe",
-                input_data  = {"prod_period": prod_period, "stat_weeks": config.STAT_WEEKS},
-                output_data = {
+                input_data={
+                    "prod_period": prod_period,
+                    "stat_weeks": config.STAT_WEEKS,
+                },
+                output_data={
                     "companies": companies,
                     "market_change_pct": trend.market_change_pct,
-                    "python_rag": {r.company: r.color.value for r in python_rag.results},
+                    "python_rag": {
+                        r.company: r.color.value for r in python_rag.results
+                    },
                 },
-                duration_ms = duration_ms,
+                duration_ms=duration_ms,
             )
 
         return AgentState(
-            data=data, stats=stats, changes=changes,
-            trend=trend, python_rag=python_rag,
+            data=data,
+            stats=stats,
+            changes=changes,
+            trend=trend,
+            python_rag=python_rag,
         )
 
     # ------------------------------------------------------------------
@@ -366,8 +386,8 @@ class ModellingAgent:
         >>> decision = agent.think(state)
         >>> decision.verdicts[0].justification  # plain-English one-liner
         """
-        t0     = _now()
-        t      = time.monotonic()
+        t0 = _now()
+        t = time.monotonic()
 
         # Assemble the user-facing portion of the prompt from the pre-computed
         # metric sections plus the rules document.
@@ -404,31 +424,33 @@ class ModellingAgent:
             },
         ]
         if self._few_shot_block:
-            system_blocks.append({
-                "type": "text",
-                "text": self._few_shot_block,
-                "cache_control": {"type": "ephemeral"},
-            })
+            system_blocks.append(
+                {
+                    "type": "text",
+                    "text": self._few_shot_block,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
 
         last_error: Exception | None = None
         for attempt in range(config.LLM_RETRIES):
             response = self._client.messages.create(
-                model       = config.MODEL,
-                max_tokens  = 4096,
-                temperature = config.LLM_TEMPERATURE,
-                system      = system_blocks,
-                tools       = [{
-                    "name":         "submit_rag_decision",
-                    "description":  "Submit the structured RAG verdict for all companies.",
-                    "input_schema": LLMDecision.model_json_schema(),
-                }],
-                tool_choice = {"type": "tool", "name": "submit_rag_decision"},
-                messages    = [{"role": "user", "content": prompt}],
+                model=config.MODEL,
+                max_tokens=4096,
+                temperature=config.LLM_TEMPERATURE,
+                system=system_blocks,
+                tools=[
+                    {
+                        "name": "submit_rag_decision",
+                        "description": "Submit the structured RAG verdict for all companies.",
+                        "input_schema": LLMDecision.model_json_schema(),
+                    }
+                ],
+                tool_choice={"type": "tool", "name": "submit_rag_decision"},
+                messages=[{"role": "user", "content": prompt}],
             )
             try:
-                tool_block = next(
-                    b for b in response.content if b.type == "tool_use"
-                )
+                tool_block = next(b for b in response.content if b.type == "tool_use")
                 decision = LLMDecision.model_validate(tool_block.input)
                 break
             except (StopIteration, ValidationError) as exc:
@@ -442,13 +464,13 @@ class ModellingAgent:
 
         duration_ms = int((time.monotonic() - t) * 1000)
 
-        usage            = response.usage
-        cache_read_tok   = getattr(usage, "cache_read_input_tokens", 0) or 0
-        regular_in_tok   = max(0, usage.input_tokens - cache_read_tok)
-        call_cost        = (
-            regular_in_tok * config.COST_INPUT_PER_MTOK      / 1_000_000
-            + usage.output_tokens * config.COST_OUTPUT_PER_MTOK  / 1_000_000
-            + cache_read_tok      * config.COST_CACHE_READ_PER_MTOK / 1_000_000
+        usage = response.usage
+        cache_read_tok = getattr(usage, "cache_read_input_tokens", 0) or 0
+        regular_in_tok = max(0, usage.input_tokens - cache_read_tok)
+        call_cost = (
+            regular_in_tok * config.COST_INPUT_PER_MTOK / 1_000_000
+            + usage.output_tokens * config.COST_OUTPUT_PER_MTOK / 1_000_000
+            + cache_read_tok * config.COST_CACHE_READ_PER_MTOK / 1_000_000
         )
         state.run_cost_usd += call_cost
 
@@ -459,22 +481,25 @@ class ModellingAgent:
                 f"ANTHROPIC_SPEND_CAP_USD=${spend_cap}"
             )
 
-        verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
+        verdicts_str = ", ".join(
+            f"{v.company}:{v.color.value}" for v in decision.verdicts
+        )
 
         if not self._dry_run:
             self._store.log_step(
-                "think", t0,
+                "think",
+                t0,
                 f"LLM assigned colours: {verdicts_str}. "
                 f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out.",
             )
             self._store.log_llm_call(
-                step_name     = "think",
-                model         = config.MODEL,
-                prompt        = prompt,
-                response      = decision.model_dump_json(),
-                input_tokens  = usage.input_tokens,
-                output_tokens = usage.output_tokens,
-                duration_ms   = duration_ms,
+                step_name="think",
+                model=config.MODEL,
+                prompt=prompt,
+                response=decision.model_dump_json(),
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                duration_ms=duration_ms,
             )
 
         return decision
@@ -506,10 +531,10 @@ class ModellingAgent:
         >>> state.llm_decision = agent.think(state)
         >>> agent.act(state)  # prints report and persists all logs
         """
-        t0       = _now()
-        t        = time.monotonic()
+        t0 = _now()
+        t = time.monotonic()
         decision = state.llm_decision
-        prod     = state.python_rag.prod_period
+        prod = state.python_rag.prod_period
 
         # ── Terminal report ──────────────────────────────────────────
         print(f"\n{'=' * 64}")
@@ -518,12 +543,16 @@ class ModellingAgent:
 
         print("\n── RAG Verdict (LLM) ──")
         for v in decision.verdicts:
-            print(f"  {v.company:12s}  {_RAG_SYMBOL.get(v.color, v.color.value.upper())}")
+            print(
+                f"  {v.company:12s}  {_RAG_SYMBOL.get(v.color, v.color.value.upper())}"
+            )
             print(f"               {v.justification}")
 
         print("\n── Python Cross-check ──")
         for r in state.python_rag.results:
-            print(f"  {r.company:12s}  {_RAG_SYMBOL.get(r.color, r.color.value.upper())}")
+            print(
+                f"  {r.company:12s}  {_RAG_SYMBOL.get(r.color, r.color.value.upper())}"
+            )
 
         print("\n── Analyst Narrative ──")
         print(decision.narrative)
@@ -543,8 +572,8 @@ class ModellingAgent:
         # independent of the agent's Pydantic schema.
         llm_rows = [
             {
-                "company":       v.company,
-                "color":         v.color.value,
+                "company": v.company,
+                "color": v.color.value,
                 "justification": v.justification,
                 "conditions": {
                     "c1": v.conditions.condition_1_stat_range_met,
@@ -557,8 +586,8 @@ class ModellingAgent:
         ]
         python_rows = [
             {
-                "company":       r.company,
-                "color":         r.color.value,
+                "company": r.company,
+                "color": r.color.value,
                 "justification": r.justification,
                 "conditions": {
                     "c1": r.stat_range_condition.met,
@@ -576,30 +605,38 @@ class ModellingAgent:
         # We iterate over LLM verdicts and look up each one in the Python
         # results list — O(n²) but n is always very small (≤10 companies).
         agreements = sum(
-            1 for v in decision.verdicts
-            if any(r.company == v.company and r.color.value == v.color.value
-                   for r in state.python_rag.results)
+            1
+            for v in decision.verdicts
+            if any(
+                r.company == v.company and r.color.value == v.color.value
+                for r in state.python_rag.results
+            )
         )
         duration_ms = int((time.monotonic() - t) * 1000)
 
         self._store.log_step(
-            "act", t0,
+            "act",
+            t0,
             f"Displayed report. LLM/Python agreement: {agreements}/{len(decision.verdicts)}.",
         )
         self._store.log_trace(
             "act",
-            input_data  = {"prod_period": prod},
-            output_data = {
-                "llm_verdicts":    {v.company: v.color.value for v in decision.verdicts},
-                "python_verdicts": {r.company: r.color.value for r in state.python_rag.results},
-                "agreements":      agreements,
+            input_data={"prod_period": prod},
+            output_data={
+                "llm_verdicts": {v.company: v.color.value for v in decision.verdicts},
+                "python_verdicts": {
+                    r.company: r.color.value for r in state.python_rag.results
+                },
+                "agreements": agreements,
             },
-            duration_ms = duration_ms,
+            duration_ms=duration_ms,
         )
 
         # Finalize: generate an LLM summary sentence and write keyword tags.
         # This is intentionally the last step so it captures the full session.
-        self._store.finalize(state, decision, self._client, estimated_cost_usd=state.run_cost_usd)
+        self._store.finalize(
+            state, decision, self._client, estimated_cost_usd=state.run_cost_usd
+        )
 
         # ── Agreement-rate alerting (Backlog #21) ─────────────────────────
         # Check whether LLM/Python agreement has declined over the recent
@@ -636,7 +673,7 @@ class ModellingAgent:
         >>> decision = agent.run(period=2510)
         >>> decision.verdicts[0].color
         """
-        state              = self.observe(period=period)
+        state = self.observe(period=period)
         state.llm_decision = self.think(state)
         self.act(state)
         return state.llm_decision
@@ -645,6 +682,7 @@ class ModellingAgent:
 # ------------------------------------------------------------------
 # Few-shot block builder
 # ------------------------------------------------------------------
+
 
 def _build_few_shot_block(overrides: list[dict]) -> str | None:
     """Format recent analyst corrections as a few-shot calibration block.
@@ -691,12 +729,12 @@ def _build_few_shot_block(overrides: list[dict]) -> str | None:
         "",
     ]
     for o in overrides:
-        period  = o["prod_period"]
+        period = o["prod_period"]
         company = o["company"]
-        llm     = o["llm_color"].upper()
-        human   = o["human_color"].upper()
-        conf    = o["confidence"]
-        reason  = o["reasoning"].strip()
+        llm = o["llm_color"].upper()
+        human = o["human_color"].upper()
+        conf = o["confidence"]
+        reason = o["reasoning"].strip()
 
         lines.append(f"Week {period} — {company}")
         lines.append(
@@ -857,10 +895,12 @@ def _build_prompt(state: AgentState) -> str:
     str
         User-message portion of the prompt, ready to send to the LLM.
     """
-    return "\n\n".join([
-        _fmt_trend(state.trend),
-        _fmt_stats(state.stats),
-        _fmt_changes(state.changes),
-        "Apply the RAG rules (provided in the system prompt) to assign a colour "
-        "and conditions assessment for each company, then write the analyst narrative.",
-    ])
+    return "\n\n".join(
+        [
+            _fmt_trend(state.trend),
+            _fmt_stats(state.stats),
+            _fmt_changes(state.changes),
+            "Apply the RAG rules (provided in the system prompt) to assign a colour "
+            "and conditions assessment for each company, then write the analyst narrative.",
+        ]
+    )

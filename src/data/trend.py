@@ -35,8 +35,9 @@ class TrendVerdict(str, Enum):
     Inheriting from ``str`` enables direct JSON serialisation and allows
     the verdict to be embedded in f-strings without ``.value``.
     """
-    follows     = "follows"
-    stable      = "stable"
+
+    follows = "follows"
+    stable = "stable"
     not_follows = "not_follows"
 
 
@@ -54,10 +55,11 @@ class CompanyTrendResult(BaseModel):
     verdict :
         Three-way Rule 1 verdict.
     """
-    company:              str
+
+    company: str
     modelling_change_pct: float
-    market_change_pct:    float
-    verdict:              TrendVerdict
+    market_change_pct: float
+    verdict: TrendVerdict
 
 
 class MarketTrendAssessment(BaseModel):
@@ -72,9 +74,10 @@ class MarketTrendAssessment(BaseModel):
     results :
         One ``CompanyTrendResult`` per company.
     """
-    prod_period:       int
+
+    prod_period: int
     market_change_pct: float
-    results:           list[CompanyTrendResult]
+    results: list[CompanyTrendResult]
 
 
 def _pct_change(current: float, previous: float) -> float:
@@ -177,21 +180,23 @@ def compute_market_trend(data: ProductionData) -> MarketTrendAssessment:
     """
     # Take the single UK market row; index 0 is safe because fetch_production_data
     # always returns at least one market row (or the DB is fundamentally broken).
-    market        = data.market_data[0]
+    market = data.market_data[0]
     market_change = _pct_change(market.prod_period_sales, market.previous_period_sales)
 
     results = [
         CompanyTrendResult(
-            company              = r.company,
+            company=r.company,
             # Compute the company's % change separately for the result object
             # and for the verdict call — slightly verbose but avoids an
             # intermediate variable that would clutter the list comprehension.
-            modelling_change_pct = _pct_change(
+            modelling_change_pct=_pct_change(
                 r.prod_period_modelled_result, r.previous_period_modelled_result
             ),
-            market_change_pct    = market_change,
-            verdict              = _verdict(
-                _pct_change(r.prod_period_modelled_result, r.previous_period_modelled_result),
+            market_change_pct=market_change,
+            verdict=_verdict(
+                _pct_change(
+                    r.prod_period_modelled_result, r.previous_period_modelled_result
+                ),
                 market_change,
             ),
         )
@@ -199,7 +204,9 @@ def compute_market_trend(data: ProductionData) -> MarketTrendAssessment:
     ]
 
     return MarketTrendAssessment(
-        prod_period       = data.modelling_results[0].prod_period if data.modelling_results else 0,
-        market_change_pct = market_change,
-        results           = results,
+        prod_period=(
+            data.modelling_results[0].prod_period if data.modelling_results else 0
+        ),
+        market_change_pct=market_change,
+        results=results,
     )

@@ -5,53 +5,52 @@ Covers _build_colour_distribution and _build_agreement — the two functions
 called out in Backlog #9 — plus _rate as a shared helper.
 """
 
-import pytest
-
 from data.leaderboard import (
     _build_agreement,
     _build_colour_distribution,
     _rate,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _audit(llm_color: str, python_color: str, agreed: int | None = None) -> dict:
     """Build a minimal rag_audit row dict."""
     if agreed is None:
         agreed = int(llm_color == python_color)
     return {
-        "llm_color":         llm_color,
-        "python_color":      python_color,
-        "agreed":            agreed,
-        "llm_conditions":    "{}",
+        "llm_color": llm_color,
+        "python_color": python_color,
+        "agreed": agreed,
+        "llm_conditions": "{}",
         "python_conditions": "{}",
-        "prod_period":       2525,
-        "company":           "Testco",
+        "prod_period": 2525,
+        "company": "Testco",
     }
 
 
 def _human(llm_color: str, human_color: str, python_color: str = "green") -> dict:
     """Build a minimal human_reviews row dict."""
     return {
-        "llm_color":         llm_color,
-        "human_color":       human_color,
-        "python_color":      python_color,
-        "agrees_with_llm":   int(human_color == llm_color),
+        "llm_color": llm_color,
+        "human_color": human_color,
+        "python_color": python_color,
+        "agrees_with_llm": int(human_color == llm_color),
         "agrees_with_python": int(human_color == python_color),
-        "override":          int(human_color != llm_color),
-        "confidence":        4,
-        "prod_period":       2525,
-        "session_id":        "abc123",
-        "company":           "Testco",
+        "override": int(human_color != llm_color),
+        "confidence": 4,
+        "prod_period": 2525,
+        "session_id": "abc123",
+        "company": "Testco",
     }
 
 
 # ---------------------------------------------------------------------------
 # _rate
 # ---------------------------------------------------------------------------
+
 
 class TestRate:
     def test_normal(self):
@@ -74,6 +73,7 @@ class TestRate:
 # ---------------------------------------------------------------------------
 # _build_colour_distribution
 # ---------------------------------------------------------------------------
+
 
 class TestBuildColourDistribution:
     def test_empty_audit(self):
@@ -129,6 +129,7 @@ class TestBuildColourDistribution:
 # _build_agreement
 # ---------------------------------------------------------------------------
 
+
 class TestBuildAgreement:
     def test_empty_returns_zero_rates(self):
         stats = _build_agreement([], [])
@@ -149,9 +150,9 @@ class TestBuildAgreement:
 
     def test_partial_llm_python_agreement(self):
         rows = [
-            _audit("green", "green"),   # agreed
-            _audit("yellow", "red"),    # disagreed
-            _audit("red", "red"),       # agreed
+            _audit("green", "green"),  # agreed
+            _audit("yellow", "red"),  # disagreed
+            _audit("red", "red"),  # agreed
             _audit("green", "yellow"),  # disagreed
         ]
         stats = _build_agreement(rows, [])
@@ -184,8 +185,8 @@ class TestBuildAgreement:
     def test_human_mixed_agreement(self):
         audit = [_audit("green", "green"), _audit("red", "red")]
         human = [
-            _human("green", "green"),   # agreed
-            _human("red", "yellow"),    # overrode
+            _human("green", "green"),  # agreed
+            _human("red", "yellow"),  # overrode
         ]
         stats = _build_agreement(audit, human)
         assert stats.human_llm_agreed == 1

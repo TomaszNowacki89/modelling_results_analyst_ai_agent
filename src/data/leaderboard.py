@@ -52,6 +52,7 @@ _COLOR_RANK = {"green": 0, "yellow": 1, "special_yellow": 2, "red": 3}
 # Pydantic models — the full leaderboard data model
 # ---------------------------------------------------------------------------
 
+
 class ColourCount(BaseModel):
     """Count and percentage for one RAG colour across all sessions.
 
@@ -64,9 +65,10 @@ class ColourCount(BaseModel):
     pct :
         Percentage of total rows, rounded to 1 d.p.
     """
+
     color: str
     count: int
-    pct:   float
+    pct: float
 
 
 class AgreementStats(BaseModel):
@@ -87,15 +89,16 @@ class AgreementStats(BaseModel):
     human_python_total / human_python_agreed / human_python_rate :
         Same statistics for human vs Python comparisons.
     """
-    llm_python_total:    int
-    llm_python_agreed:   int
-    llm_python_rate:     float
-    human_llm_total:     Optional[int]   = None
-    human_llm_agreed:    Optional[int]   = None
-    human_llm_rate:      Optional[float] = None
-    human_python_total:  Optional[int]   = None
-    human_python_agreed: Optional[int]   = None
-    human_python_rate:   Optional[float] = None
+
+    llm_python_total: int
+    llm_python_agreed: int
+    llm_python_rate: float
+    human_llm_total: Optional[int] = None
+    human_llm_agreed: Optional[int] = None
+    human_llm_rate: Optional[float] = None
+    human_python_total: Optional[int] = None
+    human_python_agreed: Optional[int] = None
+    human_python_rate: Optional[float] = None
 
 
 class ConditionFailure(BaseModel):
@@ -110,9 +113,10 @@ class ConditionFailure(BaseModel):
     rate :
         Failure percentage (0–100) over the relevant subset of rows.
     """
+
     condition: str
-    failures:  int
-    rate:      float
+    failures: int
+    rate: float
 
 
 class Override(BaseModel):
@@ -130,9 +134,10 @@ class Override(BaseModel):
     count :
         Number of times this direction occurred.
     """
+
     from_color: str
-    to_color:   str
-    count:      int
+    to_color: str
+    count: int
 
 
 class ColourLeaderboard(BaseModel):
@@ -155,13 +160,14 @@ class ColourLeaderboard(BaseModel):
     recent_prod_periods :
         Up to 5 most recent YYWW periods with this colour.
     """
-    color:                     str
-    total_sessions:            int
+
+    color: str
+    total_sessions: int
     llm_python_agreement_rate: float
-    human_llm_agreement_rate:  Optional[float] = None
-    top_failed_conditions:     list[ConditionFailure]
-    top_tags:                  list[str]
-    recent_prod_periods:       list[int]
+    human_llm_agreement_rate: Optional[float] = None
+    top_failed_conditions: list[ConditionFailure]
+    top_tags: list[str]
+    recent_prod_periods: list[int]
 
 
 class AgentQuality(BaseModel):
@@ -178,9 +184,10 @@ class AgentQuality(BaseModel):
     condition_failure_rates :
         Per-condition failure rates across all rag_audit rows.
     """
+
     llm_stricter_than_python: int
-    llm_looser_than_python:   int
-    condition_failure_rates:  list[ConditionFailure]
+    llm_looser_than_python: int
+    condition_failure_rates: list[ConditionFailure]
 
 
 class HumanValidation(BaseModel):
@@ -203,13 +210,14 @@ class HumanValidation(BaseModel):
     avg_confidence :
         Mean analyst confidence rating across all reviews (None if no reviews).
     """
-    sessions_reviewed:   int
-    total_sessions:      int
+
+    sessions_reviewed: int
+    total_sessions: int
     review_coverage_pct: float
-    human_llm_rate:      Optional[float]
-    human_python_rate:   Optional[float]
-    overrides:           list[Override]
-    avg_confidence:      Optional[float]
+    human_llm_rate: Optional[float]
+    human_python_rate: Optional[float]
+    overrides: list[Override]
+    avg_confidence: Optional[float]
 
 
 class Leaderboard(BaseModel):
@@ -232,18 +240,20 @@ class Leaderboard(BaseModel):
     human_validation :
         L4 human review coverage and agreement.
     """
-    generated_at:        str
-    total_sessions:      int
+
+    generated_at: str
+    total_sessions: int
     colour_distribution: list[ColourCount]
-    agreement:           AgreementStats
-    by_colour:           list[ColourLeaderboard]
-    agent_quality:       AgentQuality
-    human_validation:    HumanValidation
+    agreement: AgreementStats
+    by_colour: list[ColourLeaderboard]
+    agent_quality: AgentQuality
+    human_validation: HumanValidation
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _rate(n: int, d: int) -> float:
     """Compute a percentage, returning 0.0 if the denominator is zero.
@@ -351,13 +361,11 @@ def _human_rows(session_db: Path) -> list[dict]:
     with sqlite3.connect(session_db) as conn:
         conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute(
-                """SELECT session_id, prod_period, company,
+            rows = conn.execute("""SELECT session_id, prod_period, company,
                           llm_color, python_color, human_color,
                           agrees_with_llm, agrees_with_python,
                           override, reasoning, confidence
-                   FROM human_reviews ORDER BY reviewed_at"""
-            ).fetchall()
+                   FROM human_reviews ORDER BY reviewed_at""").fetchall()
         except sqlite3.OperationalError:
             rows = []
     return [dict(r) for r in rows]
@@ -388,6 +396,7 @@ def _tag_rows(tags_db: Path) -> list[dict]:
 # Level builders
 # ---------------------------------------------------------------------------
 
+
 def _build_colour_distribution(audit: list[dict]) -> list[ColourCount]:
     """Build the L1 colour distribution from all rag_audit rows.
 
@@ -410,7 +419,7 @@ def _build_colour_distribution(audit: list[dict]) -> list[ColourCount]:
     >>> dist[0].color
     'green'
     """
-    total  = len(audit)
+    total = len(audit)
     counts: dict[str, int] = {c: 0 for c in _COLORS}
     for row in audit:
         # ``.get(row["llm_color"], 0) + 1`` handles any unexpected colour
@@ -443,7 +452,7 @@ def _build_agreement(audit: list[dict], human: list[dict]) -> AgreementStats:
     >>> stats.llm_python_rate  # e.g. 85.0
     85.0
     """
-    total  = len(audit)
+    total = len(audit)
     agreed = sum(1 for r in audit if r["agreed"])
 
     # Aggregate human agreement columns — these are stored as integers (0/1)
@@ -451,26 +460,28 @@ def _build_agreement(audit: list[dict], human: list[dict]) -> AgreementStats:
     h_llm_agreed = h_py_agreed = 0
     for r in human:
         h_llm_agreed += r["agrees_with_llm"]
-        h_py_agreed  += r["agrees_with_python"]
+        h_py_agreed += r["agrees_with_python"]
     h_total = len(human)
 
     return AgreementStats(
-        llm_python_total    = total,
-        llm_python_agreed   = agreed,
-        llm_python_rate     = _rate(agreed, total),
+        llm_python_total=total,
+        llm_python_agreed=agreed,
+        llm_python_rate=_rate(agreed, total),
         # Use ``or None`` so the Optional fields remain None (not 0) when
         # no human reviews exist — callers distinguish "zero reviews" from
         # "zero agreement" this way.
-        human_llm_total     = h_total or None,
-        human_llm_agreed    = h_llm_agreed if h_total else None,
-        human_llm_rate      = _rate(h_llm_agreed, h_total) if h_total else None,
-        human_python_total  = h_total or None,
-        human_python_agreed = h_py_agreed if h_total else None,
-        human_python_rate   = _rate(h_py_agreed, h_total) if h_total else None,
+        human_llm_total=h_total or None,
+        human_llm_agreed=h_llm_agreed if h_total else None,
+        human_llm_rate=_rate(h_llm_agreed, h_total) if h_total else None,
+        human_python_total=h_total or None,
+        human_python_agreed=h_py_agreed if h_total else None,
+        human_python_rate=_rate(h_py_agreed, h_total) if h_total else None,
     )
 
 
-def _build_condition_failures(audit: list[dict], subset: list[dict] | None = None) -> list[ConditionFailure]:
+def _build_condition_failures(
+    audit: list[dict], subset: list[dict] | None = None
+) -> list[ConditionFailure]:
     """Compute per-condition failure rates from a set of rag_audit rows.
 
     Parses the ``llm_conditions`` JSON blob for each row and counts how often
@@ -500,7 +511,7 @@ def _build_condition_failures(audit: list[dict], subset: list[dict] | None = Non
     >>> failures[0].condition  # most-failed condition
     'C3 relative_change'
     """
-    rows  = subset if subset is not None else audit
+    rows = subset if subset is not None else audit
     total = len(rows)
     if not total:
         return []
@@ -521,17 +532,20 @@ def _build_condition_failures(audit: list[dict], subset: list[dict] | None = Non
                 failures[k] += 1
 
     return sorted(
-        [ConditionFailure(condition=labels[k], failures=v, rate=_rate(v, total))
-         for k, v in failures.items()],
-        key=lambda x: x.failures, reverse=True,
+        [
+            ConditionFailure(condition=labels[k], failures=v, rate=_rate(v, total))
+            for k, v in failures.items()
+        ],
+        key=lambda x: x.failures,
+        reverse=True,
     )
 
 
 def _build_colour_leaderboard(
-    color:  str,
-    audit:  list[dict],
-    human:  list[dict],
-    tags:   list[dict],
+    color: str,
+    audit: list[dict],
+    human: list[dict],
+    tags: list[dict],
 ) -> ColourLeaderboard:
     """Build the L2 entry for one RAG colour.
 
@@ -552,7 +566,7 @@ def _build_colour_leaderboard(
     """
     # Subset to only the rows where the LLM assigned this colour.
     subset = [r for r in audit if r["llm_color"] == color]
-    h_sub  = [r for r in human if r["llm_color"] == color]
+    h_sub = [r for r in human if r["llm_color"] == color]
 
     # Most-recent 5 unique production periods for this colour.
     periods = sorted({r["prod_period"] for r in subset}, reverse=True)[:5]
@@ -561,8 +575,8 @@ def _build_colour_leaderboard(
     lp_agreed = sum(1 for r in subset if r["agreed"])
 
     # Human/LLM agreement within this colour subset.
-    h_agreed  = sum(1 for r in h_sub if r["agrees_with_llm"])
-    h_rate    = _rate(h_agreed, len(h_sub)) if h_sub else None
+    h_agreed = sum(1 for r in h_sub if r["agrees_with_llm"])
+    h_rate = _rate(h_agreed, len(h_sub)) if h_sub else None
 
     # Build a tag frequency map restricted to sessions of this colour.
     # Skip "period:XXXX" tags because they're unique per session and would
@@ -578,16 +592,18 @@ def _build_colour_leaderboard(
         tag_counts[tag] = tag_counts.get(tag, 0) + 1
 
     # Sort tags by frequency descending and take the top 5.
-    top_tags = [t for t, _ in sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)[:5]]
+    top_tags = [
+        t for t, _ in sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
 
     return ColourLeaderboard(
-        color                     = color,
-        total_sessions            = len(subset),
-        llm_python_agreement_rate = _rate(lp_agreed, len(subset)),
-        human_llm_agreement_rate  = h_rate,
-        top_failed_conditions     = _build_condition_failures(audit, subset),
-        top_tags                  = top_tags,
-        recent_prod_periods       = periods,
+        color=color,
+        total_sessions=len(subset),
+        llm_python_agreement_rate=_rate(lp_agreed, len(subset)),
+        human_llm_agreement_rate=h_rate,
+        top_failed_conditions=_build_condition_failures(audit, subset),
+        top_tags=top_tags,
+        recent_prod_periods=periods,
     )
 
 
@@ -617,7 +633,7 @@ def _build_agent_quality(audit: list[dict]) -> AgentQuality:
     """
     stricter = looser = 0
     for r in audit:
-        lr = _COLOR_RANK.get(r["llm_color"],    -1)  # -1 for unknown/unexpected colours
+        lr = _COLOR_RANK.get(r["llm_color"], -1)  # -1 for unknown/unexpected colours
         pr = _COLOR_RANK.get(r["python_color"], -1)
         if lr > pr:
             stricter += 1
@@ -625,9 +641,9 @@ def _build_agent_quality(audit: list[dict]) -> AgentQuality:
             looser += 1
 
     return AgentQuality(
-        llm_stricter_than_python = stricter,
-        llm_looser_than_python   = looser,
-        condition_failure_rates  = _build_condition_failures(audit),
+        llm_stricter_than_python=stricter,
+        llm_looser_than_python=looser,
+        condition_failure_rates=_build_condition_failures(audit),
     )
 
 
@@ -655,12 +671,12 @@ def _build_human_validation(audit: list[dict], human: list[dict]) -> HumanValida
     >>> hv.review_coverage_pct   # e.g. 60.0 (3 of 5 periods reviewed)
     60.0
     """
-    total_sessions   = len(set(r["prod_period"] for r in audit))
+    total_sessions = len(set(r["prod_period"] for r in audit))
     reviewed_periods = len(set(r["prod_period"] for r in human))
 
-    h_llm_total  = len(human)
+    h_llm_total = len(human)
     h_llm_agreed = sum(1 for r in human if r["agrees_with_llm"])
-    h_py_agreed  = sum(1 for r in human if r["agrees_with_python"])
+    h_py_agreed = sum(1 for r in human if r["agrees_with_python"])
 
     # Build the override direction histogram: group overrides by
     # (llm_color → human_color) pair, count occurrences, sort by count.
@@ -678,16 +694,16 @@ def _build_human_validation(audit: list[dict], human: list[dict]) -> HumanValida
     # Average confidence: filter out NULL values (rows with no confidence
     # recorded) before computing the mean to avoid skewing with zeros.
     confidences = [r["confidence"] for r in human if r["confidence"]]
-    avg_conf    = round(sum(confidences) / len(confidences), 2) if confidences else None
+    avg_conf = round(sum(confidences) / len(confidences), 2) if confidences else None
 
     return HumanValidation(
-        sessions_reviewed   = reviewed_periods,
-        total_sessions      = total_sessions,
-        review_coverage_pct = _rate(reviewed_periods, total_sessions),
-        human_llm_rate      = _rate(h_llm_agreed, h_llm_total) if h_llm_total else None,
-        human_python_rate   = _rate(h_py_agreed, h_llm_total)  if h_llm_total else None,
-        overrides           = overrides,
-        avg_confidence      = avg_conf,
+        sessions_reviewed=reviewed_periods,
+        total_sessions=total_sessions,
+        review_coverage_pct=_rate(reviewed_periods, total_sessions),
+        human_llm_rate=_rate(h_llm_agreed, h_llm_total) if h_llm_total else None,
+        human_python_rate=_rate(h_py_agreed, h_llm_total) if h_llm_total else None,
+        overrides=overrides,
+        avg_confidence=avg_conf,
     )
 
 
@@ -695,10 +711,11 @@ def _build_human_validation(audit: list[dict], human: list[dict]) -> HumanValida
 # Public API
 # ---------------------------------------------------------------------------
 
+
 def fetch_leaderboard(
-    audit_db:   Path = AUDIT_DB,
+    audit_db: Path = AUDIT_DB,
     session_db: Path = SESSION_DB,
-    tags_db:    Path = TAGS_DB,
+    tags_db: Path = TAGS_DB,
 ) -> Leaderboard:
     """Build the full four-level leaderboard from the three runtime databases.
 
@@ -730,20 +747,18 @@ def fetch_leaderboard(
     80.0
     """
     # Single read pass: load all rows into memory once.
-    audit  = _audit_rows(audit_db)
-    human  = _human_rows(session_db)
-    tags   = _tag_rows(tags_db)
+    audit = _audit_rows(audit_db)
+    human = _human_rows(session_db)
+    tags = _tag_rows(tags_db)
 
     return Leaderboard(
-        generated_at        = datetime.now(timezone.utc).isoformat(),
+        generated_at=datetime.now(timezone.utc).isoformat(),
         # Count unique prod_period values — each period is one "session"
         # in leaderboard terms, even if the agent was run multiple times.
-        total_sessions      = len(set(r["prod_period"] for r in audit)),
-        colour_distribution = _build_colour_distribution(audit),
-        agreement           = _build_agreement(audit, human),
-        by_colour           = [
-            _build_colour_leaderboard(c, audit, human, tags) for c in _COLORS
-        ],
-        agent_quality       = _build_agent_quality(audit),
-        human_validation    = _build_human_validation(audit, human),
+        total_sessions=len(set(r["prod_period"] for r in audit)),
+        colour_distribution=_build_colour_distribution(audit),
+        agreement=_build_agreement(audit, human),
+        by_colour=[_build_colour_leaderboard(c, audit, human, tags) for c in _COLORS],
+        agent_quality=_build_agent_quality(audit),
+        human_validation=_build_human_validation(audit, human),
     )
