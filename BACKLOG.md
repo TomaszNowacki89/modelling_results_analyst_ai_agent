@@ -14,9 +14,9 @@
 ---
 
 ## P2 — Tests
-6. Unit tests for `rag.py` — cover all colour paths: 0/1/2/3/4 conditions not met, green override, special_yellow vs red (most critical logic in the project).
-7. Unit tests for `_offset_period()` in `db_fetcher.py` — year-boundary wrapping is subtle and currently untested.
-8. Unit tests for `compute_rag()` end-to-end with fixture `StatisticalAssessment` / `PeriodChangeAssessment` objects.
+6. ~~Unit tests for `rag.py` — cover all colour paths: 0/1/2/3/4 conditions not met, green override, special_yellow vs red (most critical logic in the project).~~ ✅ **Done** — `TestAssignColor` in `test_rag.py` covers all 8 colour-matrix paths including C3 green-override and the special_yellow vs red branch.
+7. ~~Unit tests for `_offset_period()` in `db_fetcher.py` — year-boundary wrapping is subtle and currently untested.~~ ✅ **Done** — `test_offset_period.py`; 14 tests covering within-year, forward/backward year boundaries, 53-week years, and large multi-week offsets.
+8. ~~Unit tests for `compute_rag()` end-to-end with fixture `StatisticalAssessment` / `PeriodChangeAssessment` objects.~~ ✅ **Done** — `TestComputeRag` in `test_rag.py`; 6 integration tests with real Pydantic fixture objects.
 9. ~~Unit tests for `_build_colour_distribution()` and `_build_agreement()` in `leaderboard.py`.~~ ✅ **Done** — `tests/test_leaderboard.py`; 19 tests covering `_rate`, `_build_colour_distribution` (empty, mixed, canonical order, unknown colour), and `_build_agreement` (LLM/Python and human agreement, overrides, None-when-no-reviews).
 
 ---
