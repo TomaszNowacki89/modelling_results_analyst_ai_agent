@@ -15,19 +15,18 @@ contain, so a mismatch surfaces immediately.
 
 from pathlib import Path
 
-import pytest
-
 from agent.rag import _DATA_SHARE_HIGH, _DATA_SHARE_LOW
 from data.change import ChangeCategory, _categorise
 
-_RULES_MD = (Path(__file__).resolve().parents[1] / "src" / "agent" / "rules.md").read_text(
-    encoding="utf-8"
-)
+_RULES_MD = (
+    Path(__file__).resolve().parents[1] / "src" / "agent" / "rules.md"
+).read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
 # Condition 4 — data share thresholds
 # ---------------------------------------------------------------------------
+
 
 class TestC4ThresholdDrift:
 
@@ -48,19 +47,30 @@ class TestC4ThresholdDrift:
     def test_c4_positive_boundary_behaviour(self):
         # _DATA_SHARE_HIGH itself must grant the exception; one step below must not.
         # This test encodes the boundary, so it breaks if the constant shifts.
-        from data.stats import CompanyAssessment, MetricAssessment, RangeCategory, Direction
+        from data.stats import (
+            CompanyAssessment,
+            Direction,
+            MetricAssessment,
+            RangeCategory,
+        )
 
         def _m(v, rc, d):
             return MetricAssessment(
-                value=v, mean=0.12, std_dev=0.02,
-                range_1_lower=0.10, range_1_upper=0.14,
-                range_2_lower=0.08, range_2_upper=0.16,
-                range_category=rc, direction=d,
+                value=v,
+                mean=0.12,
+                std_dev=0.02,
+                range_1_lower=0.10,
+                range_1_upper=0.14,
+                range_2_lower=0.08,
+                range_2_upper=0.16,
+                range_category=rc,
+                direction=d,
             )
 
         def _stats(ds):
             return CompanyAssessment(
-                company="T", period=2501,
+                company="T",
+                period=2501,
                 toys_sold=_m(160, RangeCategory.range_1, Direction.stable),
                 wrmsle=_m(0.15, RangeCategory.range_2, Direction.positive),
                 input_data_share=_m(ds, RangeCategory.range_1, Direction.stable),
@@ -69,6 +79,7 @@ class TestC4ThresholdDrift:
             )
 
         from agent.rag import _condition1_and_4
+
         c1_at, c4_at = _condition1_and_4(_stats(_DATA_SHARE_HIGH))
         assert c4_at.met, "data_share at threshold should grant C4"
 
@@ -79,6 +90,7 @@ class TestC4ThresholdDrift:
 # ---------------------------------------------------------------------------
 # Condition 3 — large-change threshold (defined in change.py, checked by rag.py)
 # ---------------------------------------------------------------------------
+
 
 class TestC3ThresholdDrift:
 
@@ -92,9 +104,9 @@ class TestC3ThresholdDrift:
     def test_large_negative_threshold_in_rules_md(self):
         assert "large_negative" in _RULES_MD
         # rules.md uses Unicode minus sign (U+2212) not ASCII hyphen
-        assert "−50%" in _RULES_MD, (
-            "rules.md should contain '−50%' (Unicode minus) as the large_negative threshold."
-        )
+        assert (
+            "−50%" in _RULES_MD
+        ), "rules.md should contain '−50%' (Unicode minus) as the large_negative threshold."
 
     def test_just_above_50_is_large_positive(self):
         assert _categorise(50.001) == ChangeCategory.large_positive

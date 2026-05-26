@@ -74,23 +74,26 @@ def _ensure_table(db_path: Path = SESSION_DB) -> None:
     db_path :
         Path to the session SQLite database.
     """
-    conn = sqlite3.connect(db_path)
-    conn.executescript(_DDL)
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(_DDL)
+
+
+# Call once at module load so log_human_review and fetch_recent_overrides
+# never hit the hot path with a schema-creation round-trip.
+_ensure_table()
 
 
 def log_human_review(
-    session_id:   str,
-    prod_period:  int,
-    company:      str,
-    reviewer_id:  str,
-    llm_color:    str,
+    session_id: str,
+    prod_period: int,
+    company: str,
+    reviewer_id: str,
+    llm_color: str,
     python_color: str,
-    human_color:  str,
-    reasoning:    str = "",
-    confidence:   int = 3,
-    db_path:      Path = SESSION_DB,
+    human_color: str,
+    reasoning: str = "",
+    confidence: int = 3,
+    db_path: Path = SESSION_DB,
 ) -> None:
     """Persist one human verdict for one company to the database.
 
@@ -136,28 +139,33 @@ def log_human_review(
     ...     confidence=4,
     ... )
     """
-    _ensure_table(db_path)
     now = datetime.now(timezone.utc).isoformat()
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """INSERT INTO human_reviews
-           (session_id, prod_period, company, reviewed_at, reviewer_id,
-            llm_color, python_color, human_color,
-            agrees_with_llm, agrees_with_python, override, reasoning, confidence)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            session_id, prod_period, company, now, reviewer_id,
-            llm_color, python_color, human_color,
-            # Derive agreement and override flags from the colour strings;
-            # stored as 0/1 integers for SQL SUM() aggregation.
-            int(human_color == llm_color),
-            int(human_color == python_color),
-            int(human_color != llm_color),  # override = analyst changed the LLM verdict
-            reasoning, confidence,
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT INTO human_reviews
+               (session_id, prod_period, company, reviewed_at, reviewer_id,
+                llm_color, python_color, human_color,
+                agrees_with_llm, agrees_with_python, override, reasoning, confidence)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                session_id,
+                prod_period,
+                company,
+                now,
+                reviewer_id,
+                llm_color,
+                python_color,
+                human_color,
+                int(human_color == llm_color),
+                int(human_color == python_color),
+                int(
+                    human_color != llm_color
+                ),  # override = analyst changed the LLM verdict
+                reasoning,
+                confidence,
+            ),
+        )
+        conn.commit()
 
 
 def fetch_recent_overrides(n: int = 5, db_path: Path = SESSION_DB) -> list[dict]:
@@ -188,37 +196,35 @@ def fetch_recent_overrides(n: int = 5, db_path: Path = SESSION_DB) -> list[dict]
     >>> overrides[0]["human_color"] # e.g. "yellow"
     'yellow'
     """
-    _ensure_table(db_path)
-    conn = sqlite3.connect(db_path)
-    rows = conn.execute(
-        """SELECT prod_period, company, llm_color, human_color, reasoning, confidence
-           FROM human_reviews
-           WHERE override = 1
-           ORDER BY reviewed_at DESC
-           LIMIT ?""",
-        (n,),
-    ).fetchall()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT prod_period, company, llm_color, human_color, reasoning, confidence
+               FROM human_reviews
+               WHERE override = 1
+               ORDER BY reviewed_at DESC
+               LIMIT ?""",
+            (n,),
+        ).fetchall()
     return [
         {
             "prod_period": r[0],
-            "company":     r[1],
-            "llm_color":   r[2],
+            "company": r[1],
+            "llm_color": r[2],
             "human_color": r[3],
-            "reasoning":   r[4] or "",
-            "confidence":  r[5],
+            "reasoning": r[4] or "",
+            "confidence": r[5],
         }
         for r in rows
     ]
 
 
 def prompt_human_review(
-    session_id:      str,
-    prod_period:     int,
-    llm_verdicts:    list[dict],   # [{"company": ..., "color": ...}]
+    session_id: str,
+    prod_period: int,
+    llm_verdicts: list[dict],  # [{"company": ..., "color": ...}]
     python_verdicts: list[dict],
-    db_path:         Path = SESSION_DB,
-    reviewer_id:     str | None = None,
+    db_path: Path = SESSION_DB,
+    reviewer_id: str | None = None,
 ) -> None:
     """Run an interactive CLI prompt for a human analyst to review agent verdicts.
 
@@ -277,8 +283,8 @@ def prompt_human_review(
     review_start = time.monotonic()
 
     for verdict in llm_verdicts:
-        company      = verdict["company"]
-        llm_color    = verdict["color"]
+        company = verdict["company"]
+        llm_color = verdict["color"]
         python_color = python_by_company.get(company, "n/a")
 
         print(f"\n  {company}")
@@ -289,13 +295,15 @@ def prompt_human_review(
 
         if agree == "y":
             human_color = llm_color
-            reasoning   = input("  Any notes? (Enter to skip): ").strip()
+            reasoning = input("  Any notes? (Enter to skip): ").strip()
         else:
             # Loop until the analyst enters a recognised colour string.
             while True:
-                human_color = input(
-                    "  Your verdict (green / yellow / special_yellow / red): "
-                ).strip().lower()
+                human_color = (
+                    input("  Your verdict (green / yellow / special_yellow / red): ")
+                    .strip()
+                    .lower()
+                )
                 if human_color in VALID_COLORS:
                     break
                 print("  Invalid colour — please try again.")
@@ -312,27 +320,28 @@ def prompt_human_review(
             print("  Please enter a number between 1 and 5.")
 
         log_human_review(
-            session_id   = session_id,
-            prod_period  = prod_period,
-            company      = company,
-            reviewer_id  = reviewer_id,
-            llm_color    = llm_color,
-            python_color = python_color,
-            human_color  = human_color,
-            reasoning    = reasoning,
-            confidence   = confidence,
-            db_path      = db_path,
+            session_id=session_id,
+            prod_period=prod_period,
+            company=company,
+            reviewer_id=reviewer_id,
+            llm_color=llm_color,
+            python_color=python_color,
+            human_color=human_color,
+            reasoning=reasoning,
+            confidence=confidence,
+            db_path=db_path,
         )
         print(f"  ✓ Saved — {company}: human={human_color.upper()}")
 
     review_duration = round(time.monotonic() - review_start)
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "UPDATE sessions SET review_duration_seconds = ? WHERE session_id = ?",
-        (review_duration, session_id),
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE sessions SET review_duration_seconds = ? WHERE session_id = ?",
+            (review_duration, session_id),
+        )
+        conn.commit()
 
     mins, secs = divmod(review_duration, 60)
-    print(f"── Review complete — {mins}m {secs:02d}s  (KPI: analyst review time) ────\n")
+    print(
+        f"── Review complete — {mins}m {secs:02d}s  (KPI: analyst review time) ────\n"
+    )

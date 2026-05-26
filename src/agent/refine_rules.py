@@ -69,12 +69,12 @@ load_dotenv()
 
 # Path constants — derived from this file's location so they work regardless
 # of the working directory.
-_REPO_ROOT    = Path(__file__).resolve().parents[2]
-_RULES_PATH   = Path(__file__).parent / "rules.md"
-_REFINE_LOG   = _REPO_ROOT / "docs" / "rules_refinement_log.md"
-_AUDIT_DB     = _REPO_ROOT / "data" / "rag_audit.db"
-_SESSION_DB   = _REPO_ROOT / "data" / "session.db"
-_TAGS_DB      = _REPO_ROOT / "data" / "tags.db"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RULES_PATH = Path(__file__).parent / "rules.md"
+_REFINE_LOG = _REPO_ROOT / "docs" / "rules_refinement_log.md"
+_AUDIT_DB = _REPO_ROOT / "data" / "rag_audit.db"
+_SESSION_DB = _REPO_ROOT / "data" / "session.db"
+_TAGS_DB = _REPO_ROOT / "data" / "tags.db"
 
 # Model for the synthesis / reasoning step.  Haiku is insufficient here —
 # the model must reason across dozens of rows and produce coherent,
@@ -89,6 +89,7 @@ _DEFAULT_WINDOW = 26
 # ---------------------------------------------------------------------------
 # Evidence gathering
 # ---------------------------------------------------------------------------
+
 
 def _gather_evidence(window: int) -> dict:
     """Collect LLM/Python disagreements, human overrides, and tag patterns.
@@ -115,8 +116,11 @@ def _gather_evidence(window: int) -> dict:
     """
     if not _AUDIT_DB.exists():
         return {
-            "periods": [], "disagreements": [], "human_overrides": [],
-            "tag_counts": {}, "total_audit_rows": 0,
+            "periods": [],
+            "disagreements": [],
+            "human_overrides": [],
+            "tag_counts": {},
+            "total_audit_rows": 0,
         }
 
     conn = sqlite3.connect(_AUDIT_DB)
@@ -132,8 +136,11 @@ def _gather_evidence(window: int) -> dict:
     if not periods:
         conn.close()
         return {
-            "periods": [], "disagreements": [], "human_overrides": [],
-            "tag_counts": {}, "total_audit_rows": 0,
+            "periods": [],
+            "disagreements": [],
+            "human_overrides": [],
+            "tag_counts": {},
+            "total_audit_rows": 0,
         }
 
     # Fetch all rows for those periods; extract disagreements.
@@ -154,7 +161,7 @@ def _gather_evidence(window: int) -> dict:
     for row in audit_rows:
         if not row["agreed"]:
             llm_cond = {}
-            py_cond  = {}
+            py_cond = {}
             try:
                 llm_cond = json.loads(row["llm_conditions"] or "{}")
             except Exception:
@@ -165,17 +172,18 @@ def _gather_evidence(window: int) -> dict:
                 pass
             # Find which conditions differ between LLM and Python.
             differing_conditions = [
-                k for k in ("c1", "c2", "c3", "c4")
-                if llm_cond.get(k) != py_cond.get(k)
+                k for k in ("c1", "c2", "c3", "c4") if llm_cond.get(k) != py_cond.get(k)
             ]
-            disagreements.append({
-                "period":               row["prod_period"],
-                "company":              row["company"],
-                "llm_color":            row["llm_color"],
-                "python_color":         row["python_color"],
-                "differing_conditions": differing_conditions,
-                "llm_justification":    row["llm_justification"],
-            })
+            disagreements.append(
+                {
+                    "period": row["prod_period"],
+                    "company": row["company"],
+                    "llm_color": row["llm_color"],
+                    "python_color": row["python_color"],
+                    "differing_conditions": differing_conditions,
+                    "llm_justification": row["llm_justification"],
+                }
+            )
 
     # Human overrides — only for the same period window.
     human_overrides = []
@@ -210,10 +218,10 @@ def _gather_evidence(window: int) -> dict:
             tag_counts[r["tag"]] += 1
 
     return {
-        "periods":          periods,
-        "disagreements":    disagreements,
-        "human_overrides":  human_overrides,
-        "tag_counts":       dict(tag_counts.most_common(20)),
+        "periods": periods,
+        "disagreements": disagreements,
+        "human_overrides": human_overrides,
+        "tag_counts": dict(tag_counts.most_common(20)),
         "total_audit_rows": total_audit_rows,
     }
 
@@ -222,7 +230,10 @@ def _gather_evidence(window: int) -> dict:
 # Proposal generation (Sonnet)
 # ---------------------------------------------------------------------------
 
-def _generate_proposals(evidence: dict, rules_text: str, client: anthropic.Anthropic) -> list[dict]:
+
+def _generate_proposals(
+    evidence: dict, rules_text: str, client: anthropic.Anthropic
+) -> list[dict]:
     """Call Sonnet to analyse the evidence and propose rule amendments.
 
     Sends the full evidence summary and current ``rules.md`` to the model
@@ -248,9 +259,9 @@ def _generate_proposals(evidence: dict, rules_text: str, client: anthropic.Anthr
           ``proposed_text`` — the replacement or addition
           ``rationale``     — why this change is warranted, citing the evidence
     """
-    n_periods      = len(evidence["periods"])
+    n_periods = len(evidence["periods"])
     n_disagreements = len(evidence["disagreements"])
-    n_overrides    = len(evidence["human_overrides"])
+    n_overrides = len(evidence["human_overrides"])
 
     # Summarise disagreement patterns by condition pair.
     condition_disagreement: Counter = Counter()
@@ -330,12 +341,17 @@ def _generate_proposals(evidence: dict, rules_text: str, client: anthropic.Anthr
                     "items": {
                         "type": "object",
                         "properties": {
-                            "rule_section":  {"type": "string"},
-                            "current_text":  {"type": "string"},
+                            "rule_section": {"type": "string"},
+                            "current_text": {"type": "string"},
                             "proposed_text": {"type": "string"},
-                            "rationale":     {"type": "string"},
+                            "rationale": {"type": "string"},
                         },
-                        "required": ["rule_section", "current_text", "proposed_text", "rationale"],
+                        "required": [
+                            "rule_section",
+                            "current_text",
+                            "proposed_text",
+                            "rationale",
+                        ],
                     },
                 }
             },
@@ -344,11 +360,11 @@ def _generate_proposals(evidence: dict, rules_text: str, client: anthropic.Anthr
     }
 
     response = client.messages.create(
-        model       = _REFINE_MODEL,
-        max_tokens  = 4096,
-        tools       = [tool_schema],
-        tool_choice = {"type": "tool", "name": "submit_rule_proposals"},
-        messages    = [{"role": "user", "content": prompt}],
+        model=_REFINE_MODEL,
+        max_tokens=4096,
+        tools=[tool_schema],
+        tool_choice={"type": "tool", "name": "submit_rule_proposals"},
+        messages=[{"role": "user", "content": prompt}],
     )
 
     tool_block = next(b for b in response.content if b.type == "tool_use")
@@ -359,9 +375,10 @@ def _generate_proposals(evidence: dict, rules_text: str, client: anthropic.Anthr
 # Interactive CLI
 # ---------------------------------------------------------------------------
 
+
 def _interactive_review(
-    proposals:   list[dict],
-    rules_text:  str,
+    proposals: list[dict],
+    rules_text: str,
     reviewer_id: str,
 ) -> tuple[str, list[dict]]:
     """Walk the analyst through each proposed amendment interactively.
@@ -419,7 +436,9 @@ def _interactive_review(
 
         final_text = p["proposed_text"]
         if choice == "e":
-            print("  Enter the amended text (end with a line containing only '---END---'):")
+            print(
+                "  Enter the amended text (end with a line containing only '---END---'):"
+            )
             lines = []
             while True:
                 line = input()
@@ -438,13 +457,15 @@ def _interactive_review(
             rules_text = rules_text.rstrip("\n") + "\n\n" + final_text + "\n"
 
         print(f"  ✓ Applied — proposal {i} accepted.")
-        accepted.append({
-            "rule_section":  p["rule_section"],
-            "current_text":  p["current_text"],
-            "accepted_text": final_text,
-            "rationale":     p["rationale"],
-            "reviewer_id":   reviewer_id,
-        })
+        accepted.append(
+            {
+                "rule_section": p["rule_section"],
+                "current_text": p["current_text"],
+                "accepted_text": final_text,
+                "rationale": p["rationale"],
+                "reviewer_id": reviewer_id,
+            }
+        )
 
     return rules_text, accepted
 
@@ -453,9 +474,10 @@ def _interactive_review(
 # Log file management
 # ---------------------------------------------------------------------------
 
+
 def _append_log_entry(
-    accepted:    list[dict],
-    periods:     list[int],
+    accepted: list[dict],
+    periods: list[int],
     reviewer_id: str,
 ) -> None:
     """Append a structured entry to ``docs/rules_refinement_log.md``.
@@ -488,11 +510,13 @@ def _append_log_entry(
             encoding="utf-8",
         )
 
-    now       = datetime.now(timezone.utc)
-    iso_date  = now.strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(timezone.utc)
+    iso_date = now.strftime("%Y-%m-%d %H:%M UTC")
     yyww_range = (
-        f"{periods[0]}–{periods[-1]}" if len(periods) > 1 else str(periods[0])
-    ) if periods else "n/a"
+        (f"{periods[0]}–{periods[-1]}" if len(periods) > 1 else str(periods[0]))
+        if periods
+        else "n/a"
+    )
 
     lines = [
         f"\n## {iso_date}",
@@ -544,6 +568,7 @@ def _append_log_entry(
 # Public entry point
 # ---------------------------------------------------------------------------
 
+
 def run_refine_rules(reviewer_id: str | None = None) -> None:
     """Run the full rules refinement cycle: gather → propose → review → apply.
 
@@ -568,8 +593,8 @@ def run_refine_rules(reviewer_id: str | None = None) -> None:
         ...
     """
     client = anthropic.Anthropic(
-        api_key     = os.environ["ANTHROPIC_API_KEY"],
-        max_retries = 3,
+        api_key=os.environ["ANTHROPIC_API_KEY"],
+        max_retries=3,
     )
 
     # Resolve reviewer ID — same pattern as prompt_human_review.
@@ -585,12 +610,14 @@ def run_refine_rules(reviewer_id: str | None = None) -> None:
     print(f"\nGathering evidence from last {window} production periods...")
     evidence = _gather_evidence(window)
 
-    n_periods  = len(evidence["periods"])
+    n_periods = len(evidence["periods"])
     n_disagree = len(evidence["disagreements"])
     n_override = len(evidence["human_overrides"])
 
     if n_periods == 0:
-        print("  No audit data found. Run the agent at least once before refining rules.")
+        print(
+            "  No audit data found. Run the agent at least once before refining rules."
+        )
         return
 
     print(

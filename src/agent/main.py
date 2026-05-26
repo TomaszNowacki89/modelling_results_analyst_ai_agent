@@ -58,34 +58,42 @@ load_dotenv()
 # ── Environment-variable defaults ─────────────────────────────────────────────
 # CLI flags always take precedence; these are only used when no corresponding
 # flag is supplied, so a scheduled BAU run needs no CLI arguments at all.
-_ENV_MODE     = os.getenv("RUN_MODE",       "").strip().lower()
-_ENV_PERIOD   = os.getenv("RUN_PERIOD",     "").strip()
+_ENV_MODE = os.getenv("RUN_MODE", "").strip().lower()
+_ENV_PERIOD = os.getenv("RUN_PERIOD", "").strip()
 _ENV_BF_START = os.getenv("BACKFILL_START", "").strip()
-_ENV_BF_END   = os.getenv("BACKFILL_END",   "").strip()
-_ENV_REVIEWER = os.getenv("REVIEWER_ID",    "").strip()
+_ENV_BF_END = os.getenv("BACKFILL_END", "").strip()
+_ENV_REVIEWER = os.getenv("REVIEWER_ID", "").strip()
 
-from agent.agent import ModellingAgent
-from agent.leaderboard_report import print_leaderboard
-from agent.refine_rules import run_refine_rules
-from data.db_fetcher import _offset_period
-from data.human_feedback import prompt_human_review
+from agent.agent import ModellingAgent  # noqa: E402
+from agent.leaderboard_report import print_leaderboard  # noqa: E402
+from agent.refine_rules import run_refine_rules  # noqa: E402
+from data.db_fetcher import _offset_period  # noqa: E402
+from data.human_feedback import prompt_human_review  # noqa: E402
 
 
-def _run_single(period: int | None, review: bool, reviewer_id: str | None = None) -> None:
+def _run_single(
+    period: int | None,
+    review: bool,
+    reviewer_id: str | None = None,
+    dry_run: bool = False,
+) -> None:
     """Run one full agent cycle for ``period`` (or the current period if None)."""
-    agent    = ModellingAgent()
+    agent = ModellingAgent(dry_run=dry_run)
     decision = agent.run(period=period)
 
-    if review:
-        llm_verdicts    = [{"company": v.company, "color": v.color.value} for v in decision.verdicts]
+    if review and not dry_run:
+        llm_verdicts = [
+            {"company": v.company, "color": v.color.value} for v in decision.verdicts
+        ]
         python_verdicts = []
 
         from data.rag_audit import DB_PATH as AUDIT_DB
+
         if AUDIT_DB.exists():
             conn = sqlite3.connect(AUDIT_DB)
             rows = conn.execute(
                 "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
-                (len(llm_verdicts),)
+                (len(llm_verdicts),),
             ).fetchall()
             conn.close()
             python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
@@ -93,16 +101,18 @@ def _run_single(period: int | None, review: bool, reviewer_id: str | None = None
         prod_period = 0
         if AUDIT_DB.exists():
             conn = sqlite3.connect(AUDIT_DB)
-            row  = conn.execute("SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1").fetchone()
+            row = conn.execute(
+                "SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1"
+            ).fetchone()
             conn.close()
             prod_period = row[0] if row else 0
 
         prompt_human_review(
-            session_id      = agent._store.session_id,
-            prod_period     = prod_period,
-            llm_verdicts    = llm_verdicts,
-            python_verdicts = python_verdicts,
-            reviewer_id     = reviewer_id,
+            session_id=agent._store.session_id,
+            prod_period=prod_period,
+            llm_verdicts=llm_verdicts,
+            python_verdicts=python_verdicts,
+            reviewer_id=reviewer_id,
         )
 
 
@@ -184,6 +194,14 @@ def main() -> None:
             "then interactively approve or reject each proposal (Backlog #24)."
         ),
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Run observe + think but skip all DB writes. Useful for testing "
+            "the agent without polluting audit logs or the leaderboard."
+        ),
+    )
     args = parser.parse_args()
 
     # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
@@ -193,7 +211,9 @@ def main() -> None:
         try:
             args.period = int(_ENV_PERIOD)
         except ValueError:
-            print(f"Warning: RUN_PERIOD={_ENV_PERIOD!r} is not a valid YYWW integer — ignoring.")
+            print(
+                f"Warning: RUN_PERIOD={_ENV_PERIOD!r} is not a valid YYWW integer — ignoring."
+            )
 
     # BACKFILL_START / BACKFILL_END → --backfill-range default
     if args.backfill_range is None and _ENV_BF_START and _ENV_BF_END:
@@ -207,7 +227,12 @@ def main() -> None:
 
     # RUN_MODE is applied only when no explicit mode flag was passed via CLI.
     # Explicit CLI flags (--leaderboard, --backfill-range, --review) always win.
-    _cli_mode_set = args.leaderboard or (args.backfill_range is not None) or args.review or args.refine_rules
+    _cli_mode_set = (
+        args.leaderboard
+        or (args.backfill_range is not None)
+        or args.review
+        or args.refine_rules
+    )
     if not _cli_mode_set and _ENV_MODE and _ENV_MODE != "bau":
         if _ENV_MODE == "leaderboard":
             args.leaderboard = True
@@ -250,12 +275,17 @@ def main() -> None:
             print(f"\n{'─' * 40}")
             print(f"  Backfilling period {p} ...")
             print(f"{'─' * 40}")
-            _run_single(period=p, review=False, reviewer_id=None)
+            _run_single(period=p, review=False, reviewer_id=None, dry_run=args.dry_run)
         print(f"\nBackfill complete. {len(periods)} period(s) written to the database.")
         return
 
     # Single-period mode (default: current week - 1, or --period override).
-    _run_single(period=args.period, review=args.review, reviewer_id=reviewer_id)
+    _run_single(
+        period=args.period,
+        review=args.review,
+        reviewer_id=reviewer_id,
+        dry_run=args.dry_run,
+    )
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ DB_PATH = Path(__file__).resolve().parents[2] / "data" / "rag_audit.db"
 # These are read at call time (not import time) so .env changes take effect
 # without restarting the process.  CLI callers can also pass overrides.
 _DEFAULT_ALERT_THRESHOLD = 0.70  # warn if agreement drops below 70 %
-_DEFAULT_ALERT_WINDOW    = 10    # examine the last 10 company-verdict rows
+_DEFAULT_ALERT_WINDOW = 10  # examine the last 10 company-verdict rows
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS rag_audit (
@@ -91,10 +91,10 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
 
 
 def log_rag_run(
-    prod_period:    int,
-    llm_results:    list[dict],
+    prod_period: int,
+    llm_results: list[dict],
     python_results: list[dict],
-    db_path:        Path = DB_PATH,
+    db_path: Path = DB_PATH,
 ) -> None:
     """Persist one audit row per company for a single agent run.
 
@@ -137,49 +137,45 @@ def log_rag_run(
     # Build a lookup dict for Python results so we can join by company name
     # in O(1) rather than scanning the list for each LLM result.
     python_by_company = {r["company"]: r for r in python_results}
-    now               = datetime.now(timezone.utc).isoformat()
-
-    conn = sqlite3.connect(db_path)
-    _ensure_db(conn)
+    now = datetime.now(timezone.utc).isoformat()
 
     rows = []
     for llm in llm_results:
         company = llm["company"]
-        py      = python_by_company.get(company, {})
-        rows.append((
-            now,
-            prod_period,
-            company,
-            llm["color"],
-            py.get("color", "unknown"),
-            # Store the agreement flag as an integer (1/0) so SQL COUNT and
-            # SUM aggregates work natively without a CASE expression.
-            int(llm["color"] == py.get("color")),
-            llm.get("justification"),
-            py.get("justification"),
-            # Serialise the conditions dicts as JSON strings; SQLite has no
-            # native dict type, but JSON strings are queryable via json_extract().
-            json.dumps(llm.get("conditions", {})),
-            json.dumps(py.get("conditions", {})),
-        ))
+        py = python_by_company.get(company, {})
+        rows.append(
+            (
+                now,
+                prod_period,
+                company,
+                llm["color"],
+                py.get("color", "unknown"),
+                int(llm["color"] == py.get("color")),
+                llm.get("justification"),
+                py.get("justification"),
+                json.dumps(llm.get("conditions", {})),
+                json.dumps(py.get("conditions", {})),
+            )
+        )
 
-    conn.executemany(
-        """INSERT INTO rag_audit
-           (logged_at, prod_period, company,
-            llm_color, python_color, agreed,
-            llm_justification, python_justification,
-            llm_conditions, python_conditions)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        rows,
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        _ensure_db(conn)
+        conn.executemany(
+            """INSERT INTO rag_audit
+               (logged_at, prod_period, company,
+                llm_color, python_color, agreed,
+                llm_justification, python_justification,
+                llm_conditions, python_conditions)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        conn.commit()
 
 
 def check_agreement_alert(
-    db_path:   Path  = DB_PATH,
+    db_path: Path = DB_PATH,
     threshold: float | None = None,
-    window:    int   | None = None,
+    window: int | None = None,
 ) -> bool:
     """Check whether LLM/Python agreement has dropped below the alert threshold.
 
@@ -228,7 +224,9 @@ def check_agreement_alert(
     # picked up without restarting the process.
     if threshold is None:
         try:
-            threshold = float(os.getenv("AGREEMENT_ALERT_THRESHOLD", _DEFAULT_ALERT_THRESHOLD))
+            threshold = float(
+                os.getenv("AGREEMENT_ALERT_THRESHOLD", _DEFAULT_ALERT_THRESHOLD)
+            )
         except (ValueError, TypeError):
             threshold = _DEFAULT_ALERT_THRESHOLD
 
@@ -242,24 +240,21 @@ def check_agreement_alert(
         # Database has not been created yet — no data to evaluate.
         return False
 
-    conn = sqlite3.connect(db_path)
-    rows = conn.execute(
-        # ORDER BY id DESC to get the most recent rows, then wrap in a
-        # sub-select so we can count agreement on exactly the last N rows.
-        "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
-        (window,),
-    ).fetchall()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
+            (window,),
+        ).fetchall()
 
     if len(rows) < 2:
         # Not enough history to make a meaningful assessment.
         return False
 
-    n_agreed    = sum(r[0] for r in rows)
+    n_agreed = sum(r[0] for r in rows)
     actual_rate = n_agreed / len(rows)
 
     if actual_rate < threshold:
-        pct_actual    = round(actual_rate * 100, 1)
+        pct_actual = round(actual_rate * 100, 1)
         pct_threshold = round(threshold * 100, 1)
         print(
             f"\n⚠️  AGREEMENT ALERT — LLM/Python agreement is {pct_actual}% "

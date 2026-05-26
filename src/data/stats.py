@@ -37,8 +37,8 @@ _METRICS = ["toys_sold", "wrmsle", "input_data_share", "wpse", "wpse_total"]
 # wpse metrics hover near 0 so a percentage band collapses; use a fixed absolute
 # threshold instead to avoid direction noise on essentially flat series.
 _ABS_THRESHOLD_METRICS = {"wpse", "wpse_total"}
-_ABS_STABLE_BAND       = 0.025   # if |value - mean| ≤ 0.025 → "stable"
-_REL_STABLE_BAND       = 0.05    # if |value - mean| / |mean| ≤ 5 % → "stable"
+_ABS_STABLE_BAND = 0.025  # if |value - mean| ≤ 0.025 → "stable"
+_REL_STABLE_BAND = 0.05  # if |value - mean| / |mean| ≤ 5 % → "stable"
 
 
 class RangeCategory(str, Enum):
@@ -54,6 +54,7 @@ class RangeCategory(str, Enum):
         Beyond two standard deviations (|value - mean| > 2σ).  Triggers a
         hard Condition 1 failure in the RAG engine.
     """
+
     range_1 = "range_1"
     range_2 = "range_2"
     outside = "outside"
@@ -72,9 +73,10 @@ class Direction(str, Enum):
         Current value is within the stable band around the mean (see module-level
         constants ``_ABS_STABLE_BAND`` and ``_REL_STABLE_BAND``).
     """
+
     positive = "positive"
     negative = "negative"
-    stable   = "stable"
+    stable = "stable"
 
 
 class MetricAssessment(BaseModel):
@@ -97,15 +99,16 @@ class MetricAssessment(BaseModel):
     direction :
         Whether ``value`` is above, below, or near the mean.
     """
-    value:          float
-    mean:           float
-    std_dev:        float
-    range_1_lower:  float
-    range_1_upper:  float
-    range_2_lower:  float
-    range_2_upper:  float
+
+    value: float
+    mean: float
+    std_dev: float
+    range_1_lower: float
+    range_1_upper: float
+    range_2_lower: float
+    range_2_upper: float
     range_category: RangeCategory
-    direction:      Direction
+    direction: Direction
 
 
 class CompanyAssessment(BaseModel):
@@ -120,13 +123,14 @@ class CompanyAssessment(BaseModel):
     toys_sold, wrmsle, input_data_share, wpse, wpse_total :
         One ``MetricAssessment`` per metric.
     """
-    company:          str
-    period:           int
-    toys_sold:        MetricAssessment
-    wrmsle:           MetricAssessment
+
+    company: str
+    period: int
+    toys_sold: MetricAssessment
+    wrmsle: MetricAssessment
     input_data_share: MetricAssessment
-    wpse:             MetricAssessment
-    wpse_total:       MetricAssessment
+    wpse: MetricAssessment
+    wpse_total: MetricAssessment
 
 
 class StatisticalAssessment(BaseModel):
@@ -141,9 +145,10 @@ class StatisticalAssessment(BaseModel):
     assessments :
         One ``CompanyAssessment`` per company found in the database.
     """
+
     weeks_analysed: int
-    prod_period:    int
-    assessments:    list[CompanyAssessment]
+    prod_period: int
+    assessments: list[CompanyAssessment]
 
 
 def _classify_range(value: float, mean: float, std_dev: float) -> RangeCategory:
@@ -254,18 +259,18 @@ def _assess(value: float, historical: list[float], metric: str) -> MetricAssessm
     >>> a.range_category
     RangeCategory.range_2
     """
-    mean    = statistics.mean(historical)
+    mean = statistics.mean(historical)
     std_dev = statistics.stdev(historical) if len(historical) > 1 else 0.0
     return MetricAssessment(
-        value          = round(value,              4),
-        mean           = round(mean,               4),
-        std_dev        = round(std_dev,            4),
-        range_1_lower  = round(mean - std_dev,     4),
-        range_1_upper  = round(mean + std_dev,     4),
-        range_2_lower  = round(mean - 2 * std_dev, 4),
-        range_2_upper  = round(mean + 2 * std_dev, 4),
-        range_category = _classify_range(value, mean, std_dev),
-        direction      = _classify_direction(value, mean, metric),
+        value=round(value, 4),
+        mean=round(mean, 4),
+        std_dev=round(std_dev, 4),
+        range_1_lower=round(mean - std_dev, 4),
+        range_1_upper=round(mean + std_dev, 4),
+        range_2_lower=round(mean - 2 * std_dev, 4),
+        range_2_upper=round(mean + 2 * std_dev, 4),
+        range_category=_classify_range(value, mean, std_dev),
+        direction=_classify_direction(value, mean, metric),
     )
 
 
@@ -318,7 +323,7 @@ def fetch_statistical_assessment(
     2510
     """
     if prod_period is None:
-        current     = _current_yyww()
+        current = _current_yyww()
         prod_period = _offset_period(current, -1)
 
     # Generate the list of YYWW periods that form the historical window.
@@ -329,60 +334,59 @@ def fetch_statistical_assessment(
         _offset_period(prod_period, -(i + 1)) for i in range(weeks)
     )
 
-    conn = sqlite3.connect(db_path)
-    cur  = conn.cursor()
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.cursor()
 
-    # Build the IN clause dynamically because SQLite doesn't support arrays.
-    # The number of ``?`` placeholders must match len(historical_periods).
-    placeholders = ",".join("?" * len(historical_periods))
-    cur.execute(
-        f"""SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
-            FROM modelling_results
-            WHERE period IN ({placeholders})
-            ORDER BY company_name, period""",
-        historical_periods,
-    )
+        # Build the IN clause dynamically because SQLite doesn't support arrays.
+        placeholders = ",".join("?" * len(historical_periods))
+        cur.execute(
+            f"""SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
+                FROM modelling_results
+                WHERE period IN ({placeholders})
+                ORDER BY company_name, period""",
+            historical_periods,
+        )
 
-    # Accumulate each metric into a list per company so statistics.mean /
-    # statistics.stdev can operate on the full window at once.
-    hist_by_company: dict[str, dict[str, list[float]]] = {}
-    for company, toys_sold, wrmsle, ids, wpse, wpse_total in cur.fetchall():
-        bucket = hist_by_company.setdefault(company, {m: [] for m in _METRICS})
-        bucket["toys_sold"].append(float(toys_sold))
-        bucket["wrmsle"].append(wrmsle)
-        bucket["input_data_share"].append(ids)
-        bucket["wpse"].append(wpse)
-        bucket["wpse_total"].append(wpse_total)
+        # Accumulate each metric into a list per company so statistics.mean /
+        # statistics.stdev can operate on the full window at once.
+        hist_by_company: dict[str, dict[str, list[float]]] = {}
+        for company, toys_sold, wrmsle, ids, wpse, wpse_total in cur.fetchall():
+            bucket = hist_by_company.setdefault(company, {m: [] for m in _METRICS})
+            bucket["toys_sold"].append(float(toys_sold))
+            bucket["wrmsle"].append(wrmsle)
+            bucket["input_data_share"].append(ids)
+            bucket["wpse"].append(wpse)
+            bucket["wpse_total"].append(wpse_total)
 
-    # Fetch the production-period row separately so we compare *current*
-    # values against the *historical* baseline, not against themselves.
-    cur.execute(
-        """SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
-           FROM modelling_results WHERE period = ?""",
-        (prod_period,),
-    )
-    current_by_company = {
-        row[0]: {
-            "toys_sold":        float(row[1]),
-            "wrmsle":           row[2],
-            "input_data_share": row[3],
-            "wpse":             row[4],
-            "wpse_total":       row[5],
+        # Fetch the production-period row separately so we compare *current*
+        # values against the *historical* baseline, not against themselves.
+        cur.execute(
+            """SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
+               FROM modelling_results WHERE period = ?""",
+            (prod_period,),
+        )
+        current_by_company = {
+            row[0]: {
+                "toys_sold": float(row[1]),
+                "wrmsle": row[2],
+                "input_data_share": row[3],
+                "wpse": row[4],
+                "wpse_total": row[5],
+            }
+            for row in cur.fetchall()
         }
-        for row in cur.fetchall()
-    }
-
-    conn.close()
 
     # Dict-comprehension unpacking: ``**{metric: _assess(...) for metric in _METRICS}``
     # feeds all five MetricAssessment keyword arguments to CompanyAssessment
     # in a single expression, avoiding five repetitive assignment lines.
     assessments = [
         CompanyAssessment(
-            company = company,
-            period  = prod_period,
+            company=company,
+            period=prod_period,
             **{
-                metric: _assess(current_by_company[company][metric], hist[metric], metric)
+                metric: _assess(
+                    current_by_company[company][metric], hist[metric], metric
+                )
                 for metric in _METRICS
             },
         )
@@ -391,7 +395,7 @@ def fetch_statistical_assessment(
     ]
 
     return StatisticalAssessment(
-        weeks_analysed = weeks,
-        prod_period    = prod_period,
-        assessments    = assessments,
+        weeks_analysed=weeks,
+        prod_period=prod_period,
+        assessments=assessments,
     )

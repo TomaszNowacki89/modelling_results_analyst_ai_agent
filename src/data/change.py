@@ -35,13 +35,14 @@ class ChangeCategory(str, Enum):
     The intermediate categories (considerable, medium) are informational
     and surfaced in the prompt to the LLM.
     """
-    large_positive        = "large_positive"
+
+    large_positive = "large_positive"
     considerable_positive = "considerable_positive"
-    medium_positive       = "medium_positive"
-    small                 = "small"
-    medium_negative       = "medium_negative"
+    medium_positive = "medium_positive"
+    small = "small"
+    medium_negative = "medium_negative"
     considerable_negative = "considerable_negative"
-    large_negative        = "large_negative"
+    large_negative = "large_negative"
 
 
 class MetricChange(BaseModel):
@@ -59,10 +60,11 @@ class MetricChange(BaseModel):
     category :
         Categorical label based on ``relative_change`` thresholds.
     """
-    current_value:   float
-    previous_value:  float
+
+    current_value: float
+    previous_value: float
     relative_change: float
-    category:        ChangeCategory
+    category: ChangeCategory
 
 
 class CompanyChange(BaseModel):
@@ -77,13 +79,14 @@ class CompanyChange(BaseModel):
     toys_sold, wrmsle, input_data_share, wpse, wpse_total :
         One ``MetricChange`` per metric.
     """
-    company:          str
-    period:           int
-    toys_sold:        MetricChange
-    wrmsle:           MetricChange
+
+    company: str
+    period: int
+    toys_sold: MetricChange
+    wrmsle: MetricChange
     input_data_share: MetricChange
-    wpse:             MetricChange
-    wpse_total:       MetricChange
+    wpse: MetricChange
+    wpse_total: MetricChange
 
 
 class PeriodChangeAssessment(BaseModel):
@@ -96,6 +99,7 @@ class PeriodChangeAssessment(BaseModel):
     assessments :
         One ``CompanyChange`` per company.
     """
+
     prod_period: int
     assessments: list[CompanyChange]
 
@@ -162,7 +166,8 @@ def _change(current: float, previous: float) -> MetricChange:
     Examples
     --------
     >>> _change(0.15, 0.10)
-    MetricChange(current_value=0.15, previous_value=0.1, relative_change=50.0, category=ChangeCategory.considerable_positive)
+    MetricChange(current_value=0.15, previous_value=0.1, relative_change=50.0,
+    category=ChangeCategory.considerable_positive)
     >>> _change(0.0, 0.0)
     MetricChange(current_value=0.0, previous_value=0.0, relative_change=0.0, category=ChangeCategory.small)
     """
@@ -170,10 +175,10 @@ def _change(current: float, previous: float) -> MetricChange:
     # produce a correct magnitude regardless of sign direction.
     relative = (current - previous) / abs(previous) * 100 if previous != 0 else 0.0
     return MetricChange(
-        current_value   = round(current,  4),
-        previous_value  = round(previous, 4),
-        relative_change = round(relative, 2),
-        category        = _categorise(relative),
+        current_value=round(current, 4),
+        previous_value=round(previous, 4),
+        relative_change=round(relative, 2),
+        category=_categorise(relative),
     )
 
 
@@ -204,13 +209,17 @@ def compute_period_change(data: ProductionData) -> PeriodChangeAssessment:
     """
     assessments = [
         CompanyChange(
-            company          = r.company,
-            period           = r.prod_period,
-            toys_sold        = _change(r.prod_period_modelled_result,      r.previous_period_modelled_result),
-            wrmsle           = _change(r.prod_period_wrmsle,               r.previous_period_wrmsle),
-            input_data_share = _change(r.prod_period_input_data_share,     r.previous_period_input_data_share),
-            wpse             = _change(r.prod_period_wpse,                 r.previous_period_wpse),
-            wpse_total       = _change(r.prod_period_wpse_total,           r.previous_period_wpse_total),
+            company=r.company,
+            period=r.prod_period,
+            toys_sold=_change(
+                r.prod_period_modelled_result, r.previous_period_modelled_result
+            ),
+            wrmsle=_change(r.prod_period_wrmsle, r.previous_period_wrmsle),
+            input_data_share=_change(
+                r.prod_period_input_data_share, r.previous_period_input_data_share
+            ),
+            wpse=_change(r.prod_period_wpse, r.previous_period_wpse),
+            wpse_total=_change(r.prod_period_wpse_total, r.previous_period_wpse_total),
         )
         for r in data.modelling_results
     ]
@@ -218,6 +227,8 @@ def compute_period_change(data: ProductionData) -> PeriodChangeAssessment:
     return PeriodChangeAssessment(
         # Guard for the empty-list edge case: prod_period defaults to 0 if
         # there are no modelling results (e.g. the database is empty).
-        prod_period = data.modelling_results[0].prod_period if data.modelling_results else 0,
-        assessments = assessments,
+        prod_period=(
+            data.modelling_results[0].prod_period if data.modelling_results else 0
+        ),
+        assessments=assessments,
     )

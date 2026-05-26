@@ -61,21 +61,22 @@ class ModellingResult(BaseModel):
     previous_period_* :
         Same metrics repeated for the previous production period.
     """
-    company:                          str
-    prod_period:                      int
-    previous_prod_period:             int
-    prod_period_modelled_result:      int
-    previous_period_modelled_result:  int
-    prod_period_wrmsle:               float
-    prod_period_wrmsle_baseline:      float
-    prod_period_input_data_share:     float
-    prod_period_wpse:                 float
-    prod_period_wpse_total:           float
-    previous_period_wrmsle:           float
-    previous_period_wrmsle_baseline:  float
+
+    company: str
+    prod_period: int
+    previous_prod_period: int
+    prod_period_modelled_result: int
+    previous_period_modelled_result: int
+    prod_period_wrmsle: float
+    prod_period_wrmsle_baseline: float
+    prod_period_input_data_share: float
+    prod_period_wpse: float
+    prod_period_wpse_total: float
+    previous_period_wrmsle: float
+    previous_period_wrmsle_baseline: float
     previous_period_input_data_share: float
-    previous_period_wpse:             float
-    previous_period_wpse_total:       float
+    previous_period_wpse: float
+    previous_period_wpse_total: float
 
 
 class MarketData(BaseModel):
@@ -96,10 +97,11 @@ class MarketData(BaseModel):
     previous_period_sales :
         Total UK toy sales in the previous period.
     """
-    country:               str
-    prod_period:           int
-    previous_period:       int
-    prod_period_sales:     int
+
+    country: str
+    prod_period: int
+    previous_period: int
+    prod_period_sales: int
     previous_period_sales: int
 
 
@@ -113,8 +115,9 @@ class ProductionData(BaseModel):
     market_data :
         One ``MarketData`` per country (one row in the simulation DB).
     """
+
     modelling_results: list[ModellingResult]
-    market_data:       list[MarketData]
+    market_data: list[MarketData]
 
 
 def _to_yyww(year: int, week: int) -> int:
@@ -269,40 +272,52 @@ def fetch_production_data(
     2510
     """
     if prod_period is None:
-        current     = _current_yyww()
+        current = _current_yyww()
         prod_period = _offset_period(current, -1)  # the period being reviewed
     prev_period = _offset_period(prod_period, -1)  # the comparison baseline
 
-    conn = sqlite3.connect(db_path)
-    cur  = conn.cursor()
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.cursor()
 
-    # Fetch both periods in one round-trip; the result is pivoted in Python.
-    cur.execute(
-        """SELECT company_name, period, toys_sold,
-                  wrmsle, wrmsle_baseline, input_data_share, wpse, wpse_total
-           FROM modelling_results WHERE period IN (?, ?)""",
-        (prod_period, prev_period),
-    )
-
-    # Build a nested dict: {company → {period → (sold, wrmsle, ...)}}
-    # so each field can be looked up by period without a second query.
-    modelling_rows: dict[str, dict[int, tuple]] = {}
-    for company, period, sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total in cur.fetchall():
-        modelling_rows.setdefault(company, {})[period] = (
-            sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total
+        # Fetch both periods in one round-trip; the result is pivoted in Python.
+        cur.execute(
+            """SELECT company_name, period, toys_sold,
+                      wrmsle, wrmsle_baseline, input_data_share, wpse, wpse_total
+               FROM modelling_results WHERE period IN (?, ?)""",
+            (prod_period, prev_period),
         )
 
-    cur.execute(
-        "SELECT company_name, period, toys_sold FROM market_trend WHERE period IN (?, ?)",
-        (prod_period, prev_period),
-    )
+        # Build a nested dict: {company → {period → (sold, wrmsle, ...)}}
+        # so each field can be looked up by period without a second query.
+        modelling_rows: dict[str, dict[int, tuple]] = {}
+        for (
+            company,
+            period,
+            sold,
+            wrmsle,
+            wrmsle_baseline,
+            ids,
+            wpse,
+            wpse_total,
+        ) in cur.fetchall():
+            modelling_rows.setdefault(company, {})[period] = (
+                sold,
+                wrmsle,
+                wrmsle_baseline,
+                ids,
+                wpse,
+                wpse_total,
+            )
 
-    # Same pivot pattern for market data: {country → {period → sold_count}}
-    market_rows: dict[str, dict[int, int]] = {}
-    for country, period, sold in cur.fetchall():
-        market_rows.setdefault(country, {})[period] = sold
+        cur.execute(
+            "SELECT company_name, period, toys_sold FROM market_trend WHERE period IN (?, ?)",
+            (prod_period, prev_period),
+        )
 
-    conn.close()
+        # Same pivot pattern for market data: {country → {period → sold_count}}
+        market_rows: dict[str, dict[int, int]] = {}
+        for country, period, sold in cur.fetchall():
+            market_rows.setdefault(country, {})[period] = sold
 
     def _get(periods: dict, period: int) -> tuple:
         """Return the metrics tuple for a period, or all-zeros if missing."""
@@ -311,31 +326,31 @@ def fetch_production_data(
     return ProductionData(
         modelling_results=[
             ModellingResult(
-                company                          = company,
-                prod_period                      = prod_period,
-                previous_prod_period             = prev_period,
-                prod_period_modelled_result      = _get(periods, prod_period)[0],
-                previous_period_modelled_result  = _get(periods, prev_period)[0],
-                prod_period_wrmsle               = _get(periods, prod_period)[1],
-                prod_period_wrmsle_baseline      = _get(periods, prod_period)[2],
-                prod_period_input_data_share     = _get(periods, prod_period)[3],
-                prod_period_wpse                 = _get(periods, prod_period)[4],
-                prod_period_wpse_total           = _get(periods, prod_period)[5],
-                previous_period_wrmsle           = _get(periods, prev_period)[1],
-                previous_period_wrmsle_baseline  = _get(periods, prev_period)[2],
-                previous_period_input_data_share = _get(periods, prev_period)[3],
-                previous_period_wpse             = _get(periods, prev_period)[4],
-                previous_period_wpse_total       = _get(periods, prev_period)[5],
+                company=company,
+                prod_period=prod_period,
+                previous_prod_period=prev_period,
+                prod_period_modelled_result=_get(periods, prod_period)[0],
+                previous_period_modelled_result=_get(periods, prev_period)[0],
+                prod_period_wrmsle=_get(periods, prod_period)[1],
+                prod_period_wrmsle_baseline=_get(periods, prod_period)[2],
+                prod_period_input_data_share=_get(periods, prod_period)[3],
+                prod_period_wpse=_get(periods, prod_period)[4],
+                prod_period_wpse_total=_get(periods, prod_period)[5],
+                previous_period_wrmsle=_get(periods, prev_period)[1],
+                previous_period_wrmsle_baseline=_get(periods, prev_period)[2],
+                previous_period_input_data_share=_get(periods, prev_period)[3],
+                previous_period_wpse=_get(periods, prev_period)[4],
+                previous_period_wpse_total=_get(periods, prev_period)[5],
             )
             for company, periods in modelling_rows.items()
         ],
         market_data=[
             MarketData(
-                country               = country,
-                prod_period           = prod_period,
-                previous_period       = prev_period,
-                prod_period_sales     = periods.get(prod_period, 0),
-                previous_period_sales = periods.get(prev_period, 0),
+                country=country,
+                prod_period=prod_period,
+                previous_period=prev_period,
+                prod_period_sales=periods.get(prod_period, 0),
+                previous_period_sales=periods.get(prev_period, 0),
             )
             for country, periods in market_rows.items()
         ],

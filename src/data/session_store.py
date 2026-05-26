@@ -27,22 +27,19 @@ Tier 3  traces.db   — Full prompt and response payloads.  Expensive to
 
 import json
 import sqlite3
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import anthropic
 
-# Absolute paths derived from this file's location.
-DATA_DIR   = Path(__file__).resolve().parents[2] / "data"
-TAGS_DB    = DATA_DIR / "tags.db"
-SESSION_DB = DATA_DIR / "session.db"
-TRACES_DB  = DATA_DIR / "traces.db"
+import config
 
-# claude-haiku-4-5: same model as the main agent; cheap for short summaries.
-_SUMMARY_MODEL  = "claude-haiku-4-5-20251001"
-_SUMMARY_TOKENS = 150
+# Absolute paths derived from this file's location.
+DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+TAGS_DB = DATA_DIR / "tags.db"
+SESSION_DB = DATA_DIR / "session.db"
+TRACES_DB = DATA_DIR / "traces.db"
 
 
 # ---------------------------------------------------------------------------
@@ -122,10 +119,8 @@ def _exec(db_path: Path, ddl: str) -> None:
     ddl :
         Multi-statement DDL string (``CREATE TABLE IF NOT EXISTS …``).
     """
-    conn = sqlite3.connect(db_path)
-    conn.executescript(ddl)
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(ddl)
 
 
 def _now() -> str:
@@ -145,6 +140,7 @@ def _now() -> str:
 # ---------------------------------------------------------------------------
 # SessionStore
 # ---------------------------------------------------------------------------
+
 
 class SessionStore:
     """Manages the three logging tiers for a single agent run.
@@ -178,29 +174,28 @@ class SessionStore:
         """
         # 12-char hex prefix of a UUID4: collision probability is negligible
         # (birthday problem: 50 % collision after ~4 billion sessions).
-        self.session_id  = uuid.uuid4().hex[:12]
+        self.session_id = uuid.uuid4().hex[:12]
         self._started_at = _now()
 
         # Create all three database files and their tables on first run.
         # ``IF NOT EXISTS`` makes these calls idempotent on subsequent runs.
-        _exec(TAGS_DB,    _TAGS_DDL)
+        _exec(TAGS_DB, _TAGS_DDL)
         _exec(SESSION_DB, _SESSION_DDL)
-        _exec(TRACES_DB,  _TRACES_DDL)
+        _exec(TRACES_DB, _TRACES_DDL)
 
         # Migration: add review_duration_seconds to existing databases that
         # pre-date this column.  ALTER TABLE has no IF NOT EXISTS in SQLite,
         # so we catch the OperationalError that fires when the column exists.
-        conn = sqlite3.connect(SESSION_DB)
-        for migration in (
-            "ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER",
-            "ALTER TABLE sessions ADD COLUMN estimated_cost_usd REAL",
-        ):
-            try:
-                conn.execute(migration)
-                conn.commit()
-            except sqlite3.OperationalError:
-                pass  # column already exists
-        conn.close()
+        with sqlite3.connect(SESSION_DB) as conn:
+            for migration in (
+                "ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER",
+                "ALTER TABLE sessions ADD COLUMN estimated_cost_usd REAL",
+            ):
+                try:
+                    conn.execute(migration)
+                    conn.commit()
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -232,16 +227,21 @@ class SessionStore:
         True
         """
         self._prod_period = prod_period
-        conn = sqlite3.connect(SESSION_DB)
-        conn.execute(
-            "INSERT INTO sessions (session_id, started_at, prod_period, status) VALUES (?,?,?,?)",
-            (self.session_id, self._started_at, prod_period, "running"),
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(SESSION_DB) as conn:
+            conn.execute(
+                "INSERT INTO sessions (session_id, started_at, prod_period, status) VALUES (?,?,?,?)",
+                (self.session_id, self._started_at, prod_period, "running"),
+            )
+            conn.commit()
         return self.session_id
 
-    def finalize(self, state, llm_decision, client: anthropic.Anthropic, estimated_cost_usd: float = 0.0) -> None:
+    def finalize(
+        self,
+        state,
+        llm_decision,
+        client: anthropic.Anthropic,
+        estimated_cost_usd: float = 0.0,
+    ) -> None:
         """Generate an LLM summary and deterministic tags, then close the session.
 
         This is always the last call in the agent lifecycle.  It:
@@ -262,26 +262,24 @@ class SessionStore:
             creating a second connection).
         """
         summary = _generate_summary(self.session_id, state, llm_decision, client)
-        tags    = _generate_tags(state, llm_decision)
-        now     = _now()
+        tags = _generate_tags(state, llm_decision)
+        now = _now()
 
         # ── Update session row ───────────────────────────────────────
-        conn = sqlite3.connect(SESSION_DB)
-        conn.execute(
-            "UPDATE sessions SET ended_at=?, status=?, summary=?, estimated_cost_usd=? WHERE session_id=?",
-            (now, "completed", summary, estimated_cost_usd, self.session_id),
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(SESSION_DB) as conn:
+            conn.execute(
+                "UPDATE sessions SET ended_at=?, status=?, summary=?, estimated_cost_usd=? WHERE session_id=?",
+                (now, "completed", summary, estimated_cost_usd, self.session_id),
+            )
+            conn.commit()
 
         # ── Bulk-insert tags ─────────────────────────────────────────
-        conn = sqlite3.connect(TAGS_DB)
-        conn.executemany(
-            "INSERT INTO tags (session_id, tag, created_at) VALUES (?,?,?)",
-            [(self.session_id, tag, now) for tag in tags],
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(TAGS_DB) as conn:
+            conn.executemany(
+                "INSERT INTO tags (session_id, tag, created_at) VALUES (?,?,?)",
+                [(self.session_id, tag, now) for tag in tags],
+            )
+            conn.commit()
 
     # ------------------------------------------------------------------
     # Tier 2 — step log (session.db)
@@ -289,10 +287,10 @@ class SessionStore:
 
     def log_step(
         self,
-        step_name:      str,
-        started_at:     str,
+        step_name: str,
+        started_at: str,
         result_summary: str,
-        status:         str = "ok",
+        status: str = "ok",
     ) -> None:
         """Write a lightweight step summary to the ``step_log`` table.
 
@@ -320,18 +318,25 @@ class SessionStore:
         ended_at = _now()
         # Parse both ISO strings to Unix timestamps for millisecond arithmetic.
         start_ts = datetime.fromisoformat(started_at).timestamp()
-        end_ts   = datetime.fromisoformat(ended_at).timestamp()
+        end_ts = datetime.fromisoformat(ended_at).timestamp()
         duration = int((end_ts - start_ts) * 1000)
 
-        conn = sqlite3.connect(SESSION_DB)
-        conn.execute(
-            """INSERT INTO step_log
-               (session_id, step_name, started_at, ended_at, duration_ms, status, result_summary)
-               VALUES (?,?,?,?,?,?,?)""",
-            (self.session_id, step_name, started_at, ended_at, duration, status, result_summary),
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(SESSION_DB) as conn:
+            conn.execute(
+                """INSERT INTO step_log
+                   (session_id, step_name, started_at, ended_at, duration_ms, status, result_summary)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (
+                    self.session_id,
+                    step_name,
+                    started_at,
+                    ended_at,
+                    duration,
+                    status,
+                    result_summary,
+                ),
+            )
+            conn.commit()
 
     # ------------------------------------------------------------------
     # Tier 3 — full traces (traces.db)
@@ -339,8 +344,8 @@ class SessionStore:
 
     def log_trace(
         self,
-        step_name:   str,
-        input_data:  dict,
+        step_name: str,
+        input_data: dict,
         output_data: dict,
         duration_ms: int,
     ) -> None:
@@ -370,28 +375,31 @@ class SessionStore:
         ...     duration_ms=142,
         ... )
         """
-        conn = sqlite3.connect(TRACES_DB)
-        conn.execute(
-            """INSERT INTO trace_steps
-               (session_id, step_name, timestamp, input_data, output_data, duration_ms)
-               VALUES (?,?,?,?,?,?)""",
-            (
-                self.session_id, step_name, _now(),
-                json.dumps(input_data), json.dumps(output_data), duration_ms,
-            ),
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(TRACES_DB) as conn:
+            conn.execute(
+                """INSERT INTO trace_steps
+                   (session_id, step_name, timestamp, input_data, output_data, duration_ms)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    self.session_id,
+                    step_name,
+                    _now(),
+                    json.dumps(input_data),
+                    json.dumps(output_data),
+                    duration_ms,
+                ),
+            )
+            conn.commit()
 
     def log_llm_call(
         self,
-        step_name:     str,
-        model:         str,
-        prompt:        str,
-        response:      str,
-        input_tokens:  int,
+        step_name: str,
+        model: str,
+        prompt: str,
+        response: str,
+        input_tokens: int,
         output_tokens: int,
-        duration_ms:   int,
+        duration_ms: int,
     ) -> None:
         """Write the full LLM prompt and response to the ``llm_calls`` table.
 
@@ -427,24 +435,31 @@ class SessionStore:
         ...     input_tokens=1200, output_tokens=300, duration_ms=850,
         ... )
         """
-        conn = sqlite3.connect(TRACES_DB)
-        conn.execute(
-            """INSERT INTO llm_calls
-               (session_id, step_name, timestamp, model, prompt, response,
-                input_tokens, output_tokens, duration_ms)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                self.session_id, step_name, _now(), model,
-                prompt, response, input_tokens, output_tokens, duration_ms,
-            ),
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(TRACES_DB) as conn:
+            conn.execute(
+                """INSERT INTO llm_calls
+                   (session_id, step_name, timestamp, model, prompt, response,
+                    input_tokens, output_tokens, duration_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    self.session_id,
+                    step_name,
+                    _now(),
+                    model,
+                    prompt,
+                    response,
+                    input_tokens,
+                    output_tokens,
+                    duration_ms,
+                ),
+            )
+            conn.commit()
 
 
 # ---------------------------------------------------------------------------
 # Tag generation (deterministic — no LLM)
 # ---------------------------------------------------------------------------
+
 
 def _generate_tags(state, llm_decision) -> list[str]:
     """Build a list of keyword tags from the session's data and verdicts.
@@ -498,7 +513,7 @@ def _generate_tags(state, llm_decision) -> list[str]:
         tags.append(f"{company_key}:{v.color.value}")
 
         # Agreement tag: one of "agreed" or "disagreed" per company.
-        py    = python_by_company.get(v.company)
+        py = python_by_company.get(v.company)
         if py:
             agree = "agreed" if v.color.value == py.color.value else "disagreed"
             tags.append(f"llm_python:{company_key}:{agree}")
@@ -544,7 +559,9 @@ _SUMMARY_SYSTEM = (
 )
 
 
-def _generate_summary(session_id: str, state, llm_decision, client: anthropic.Anthropic) -> str:
+def _generate_summary(
+    session_id: str, state, llm_decision, client: anthropic.Anthropic
+) -> str:
     """Generate a 2–3 sentence plain-English summary of the session using the LLM.
 
     The summary is stored in the ``sessions`` table and is the cheapest way
@@ -587,8 +604,8 @@ def _generate_summary(session_id: str, state, llm_decision, client: anthropic.An
         f"Period:  {state.python_rag.prod_period}",
     ]
     for v in llm_decision.verdicts:
-        py       = python_by_company.get(v.company)
-        agreed   = py and v.color.value == py.color.value
+        py = python_by_company.get(v.company)
+        agreed = py and v.color.value == py.color.value
         py_color = py.color.value if py else "n/a"
         lines.append(
             f"{v.company}: LLM={v.color.value.upper()}  Python={py_color.upper()}  "
@@ -605,21 +622,23 @@ def _generate_summary(session_id: str, state, llm_decision, client: anthropic.An
     # (e.g. "stat_range failed for Happybaby").
     for v in llm_decision.verdicts:
         failed = [
-            name for name, met in [
-                ("stat_range",   v.conditions.condition_1_stat_range_met),
+            name
+            for name, met in [
+                ("stat_range", v.conditions.condition_1_stat_range_met),
                 ("market_trend", v.conditions.condition_2_market_trend_met),
-                ("rel_change",   v.conditions.condition_3_relative_change_met),
-                ("data_share",   v.conditions.condition_4_data_share_met),
-            ] if not met
+                ("rel_change", v.conditions.condition_3_relative_change_met),
+                ("data_share", v.conditions.condition_4_data_share_met),
+            ]
+            if not met
         ]
         if failed:
             lines.append(f"{v.company} failed conditions: {', '.join(failed)}")
 
     response = client.messages.create(
-        model       = _SUMMARY_MODEL,
-        max_tokens  = _SUMMARY_TOKENS,
-        temperature = 0,
-        system      = _SUMMARY_SYSTEM,
-        messages    = [{"role": "user", "content": "\n".join(lines)}],
+        model=config.SUMMARY_MODEL,
+        max_tokens=config.SUMMARY_TOKENS,
+        temperature=0,
+        system=_SUMMARY_SYSTEM,
+        messages=[{"role": "user", "content": "\n".join(lines)}],
     )
     return response.content[0].text.strip()
