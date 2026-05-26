@@ -1,5 +1,5 @@
 """
-Rules refinement cycle with human-in-the-loop sign-off (Backlog #24).
+Rules refinement cycle with human-in-the-loop sign-off.
 
 Why this module exists
 ----------------------
@@ -359,7 +359,7 @@ def _generate_proposals(
         },
     }
 
-    response = client.messages.create(
+    response = client.messages.create(  # type: ignore[call-overload]
         model=_REFINE_MODEL,
         max_tokens=4096,
         tools=[tool_schema],

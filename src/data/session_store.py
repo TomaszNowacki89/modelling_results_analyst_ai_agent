@@ -21,8 +21,11 @@ Tier 3  traces.db   — Full prompt and response payloads.  Expensive to
                        query but necessary for debugging, replay, and
                        fine-tuning analysis.
                        * ``trace_steps`` — step-level I/O as JSON blobs.
-                       * ``llm_calls``   — exact prompt text, model response,
-                         and token counts for every LLM call.
+                       * ``llm_calls``   — exact (anonymised) prompt text,
+                         model response, token counts, and the anonymisation
+                         mapping for every LLM call.
+                       * ``token_usage`` — per-session token breakdown and
+                         estimated cost; queried by ``--usage`` CLI flag.
 """
 
 import json
@@ -100,8 +103,22 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     response       TEXT,
     input_tokens   INTEGER,
     output_tokens  INTEGER,
-    duration_ms    INTEGER
+    duration_ms    INTEGER,
+    anon_mapping   TEXT
 );
+CREATE TABLE IF NOT EXISTS token_usage (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id            TEXT    NOT NULL,
+    prod_period           INTEGER,
+    logged_at             TEXT    NOT NULL,
+    input_tokens          INTEGER NOT NULL,
+    output_tokens         INTEGER NOT NULL,
+    cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd    REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
+CREATE INDEX IF NOT EXISTS idx_token_usage_period  ON token_usage(prod_period);
 """
 
 
@@ -183,9 +200,9 @@ class SessionStore:
         _exec(SESSION_DB, _SESSION_DDL)
         _exec(TRACES_DB, _TRACES_DDL)
 
-        # Migration: add review_duration_seconds to existing databases that
-        # pre-date this column.  ALTER TABLE has no IF NOT EXISTS in SQLite,
-        # so we catch the OperationalError that fires when the column exists.
+        # Migrations: add columns to existing databases that pre-date them.
+        # ALTER TABLE has no IF NOT EXISTS in SQLite, so we catch the
+        # OperationalError that fires when the column already exists.
         with sqlite3.connect(SESSION_DB) as conn:
             for migration in (
                 "ALTER TABLE sessions ADD COLUMN review_duration_seconds INTEGER",
@@ -196,6 +213,29 @@ class SessionStore:
                     conn.commit()
                 except sqlite3.OperationalError:
                     pass  # column already exists
+
+        with sqlite3.connect(TRACES_DB) as conn:
+            for migration in (
+                "ALTER TABLE llm_calls ADD COLUMN anon_mapping TEXT",
+                (
+                    "CREATE TABLE IF NOT EXISTS token_usage ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "session_id TEXT NOT NULL, "
+                    "prod_period INTEGER, "
+                    "logged_at TEXT NOT NULL, "
+                    "input_tokens INTEGER NOT NULL, "
+                    "output_tokens INTEGER NOT NULL, "
+                    "cache_read_tokens INTEGER NOT NULL DEFAULT 0, "
+                    "cache_creation_tokens INTEGER NOT NULL DEFAULT 0, "
+                    "estimated_cost_usd REAL NOT NULL"
+                    ")"
+                ),
+            ):
+                try:
+                    conn.execute(migration)
+                    conn.commit()
+                except sqlite3.OperationalError:
+                    pass  # column or table already exists
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -400,6 +440,7 @@ class SessionStore:
         input_tokens: int,
         output_tokens: int,
         duration_ms: int,
+        anon_mapping: dict | None = None,
     ) -> None:
         """Write the full LLM prompt and response to the ``llm_calls`` table.
 
@@ -413,23 +454,30 @@ class SessionStore:
         step_name :
             Identifier of the agent step that triggered the LLM call.
         model :
-            Model identifier string, e.g. ``"gpt-4o-mini"``.
+            Model identifier string, e.g. ``"claude-haiku-4-5-20251001"``.
         prompt :
-            The complete user-role prompt sent to the LLM.
+            The complete user-role prompt sent to the LLM (may contain
+            anonymised company aliases rather than real names).
         response :
             The LLM response as a string (JSON for structured output calls,
             plain text for summary calls).
         input_tokens :
-            Number of prompt tokens consumed (from ``completion.usage``).
+            Number of prompt tokens consumed (from ``response.usage``).
         output_tokens :
             Number of completion tokens generated.
         duration_ms :
             Wall-clock time for the API round-trip in milliseconds.
+        anon_mapping :
+            Forward mapping from real company name to alias used in this
+            prompt (``{"Babyfun Ltd": "AmberFalcon", ...}``).  Stored as
+            JSON so the anonymised prompt can be reconstructed during
+            debugging without a re-run.  ``None`` when anonymisation is
+            disabled.
 
         Examples
         --------
         >>> store.log_llm_call(
-        ...     step_name="think", model="gpt-4o-mini",
+        ...     step_name="think", model="claude-haiku-4-5-20251001",
         ...     prompt="## Acceptance Rules\\n...",
         ...     response='{"verdicts": [...]}',
         ...     input_tokens=1200, output_tokens=300, duration_ms=850,
@@ -439,8 +487,8 @@ class SessionStore:
             conn.execute(
                 """INSERT INTO llm_calls
                    (session_id, step_name, timestamp, model, prompt, response,
-                    input_tokens, output_tokens, duration_ms)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                    input_tokens, output_tokens, duration_ms, anon_mapping)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
                     self.session_id,
                     step_name,
@@ -451,9 +499,163 @@ class SessionStore:
                     input_tokens,
                     output_tokens,
                     duration_ms,
+                    json.dumps(anon_mapping) if anon_mapping else None,
                 ),
             )
             conn.commit()
+
+    def log_token_usage(
+        self,
+        prod_period: int,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int,
+        cache_creation_tokens: int,
+        estimated_cost_usd: float,
+    ) -> None:
+        """Persist one token-usage row per agent run to the ``token_usage`` table.
+
+        Called by ``agent.py`` after each ``think()`` call so cumulative cost
+        is recorded even if the session does not reach ``finalize()`` (e.g.
+        a crash during ``act()``).  The ``--usage`` CLI flag queries this
+        table to print aggregate statistics without re-running the agent.
+
+        Parameters
+        ----------
+        prod_period :
+            YYWW integer of the production period being reviewed.
+        input_tokens :
+            Total non-cached prompt tokens charged at the standard input rate.
+        output_tokens :
+            Completion tokens generated by the model.
+        cache_read_tokens :
+            Prompt tokens served from the Anthropic prompt cache (cheaper).
+            Non-zero only when the stable system-prompt prefix exceeds
+            Haiku's 4,096-token caching threshold.
+        cache_creation_tokens :
+            Tokens written into the cache on the first call of a session
+            (one-off cost; cheaper than repeated full input).
+        estimated_cost_usd :
+            Computed cost in US dollars using the per-token rates from
+            ``config.py`` (``COST_INPUT_PER_MTOK``, ``COST_OUTPUT_PER_MTOK``,
+            ``COST_CACHE_READ_PER_MTOK``).
+
+        Examples
+        --------
+        >>> store.log_token_usage(
+        ...     prod_period=2523,
+        ...     input_tokens=1200, output_tokens=300,
+        ...     cache_read_tokens=2600, cache_creation_tokens=0,
+        ...     estimated_cost_usd=0.0014,
+        ... )
+        """
+        with sqlite3.connect(TRACES_DB) as conn:
+            conn.execute(
+                """INSERT INTO token_usage
+                   (session_id, prod_period, logged_at,
+                    input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens,
+                    estimated_cost_usd)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    self.session_id,
+                    prod_period,
+                    _now(),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    estimated_cost_usd,
+                ),
+            )
+            conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Token usage reporting (queried by --usage CLI flag)
+# ---------------------------------------------------------------------------
+
+
+def fetch_token_usage_report() -> dict:
+    """Aggregate token usage statistics from all past sessions.
+
+    Queries the ``token_usage`` table in ``traces.db`` and returns a
+    summary dict with total spend, average cost per session, and the
+    most recent N rows for trend display.
+
+    Returns
+    -------
+    dict
+        Keys: ``total_sessions``, ``total_cost_usd``, ``avg_cost_usd``,
+        ``total_input_tokens``, ``total_output_tokens``,
+        ``total_cache_read_tokens``, ``recent`` (list of dicts, newest first).
+        All token counts are cumulative across all sessions.
+
+    Examples
+    --------
+    >>> report = fetch_token_usage_report()
+    >>> report["total_sessions"]
+    12
+    >>> report["avg_cost_usd"]  # e.g. 0.0021
+    0.0021
+    """
+    if not TRACES_DB.exists():
+        return {
+            "total_sessions": 0,
+            "total_cost_usd": 0.0,
+            "avg_cost_usd": 0.0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_cache_read_tokens": 0,
+            "recent": [],
+        }
+
+    with sqlite3.connect(TRACES_DB) as conn:
+        conn.row_factory = sqlite3.Row
+
+        # Check table exists (traces.db may pre-date the token_usage table).
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "token_usage" not in tables:
+            return {
+                "total_sessions": 0,
+                "total_cost_usd": 0.0,
+                "avg_cost_usd": 0.0,
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_cache_read_tokens": 0,
+                "recent": [],
+            }
+
+        totals = conn.execute("""SELECT
+                COUNT(DISTINCT session_id)  AS sessions,
+                SUM(estimated_cost_usd)     AS cost,
+                SUM(input_tokens)           AS inp,
+                SUM(output_tokens)          AS out,
+                SUM(cache_read_tokens)      AS cached
+               FROM token_usage""").fetchone()
+
+        recent = conn.execute("""SELECT session_id, prod_period, logged_at,
+                      input_tokens, output_tokens,
+                      cache_read_tokens, estimated_cost_usd
+               FROM token_usage
+               ORDER BY id DESC LIMIT 10""").fetchall()
+
+    n = totals["sessions"] or 0
+    cost = totals["cost"] or 0.0
+    return {
+        "total_sessions": n,
+        "total_cost_usd": cost,
+        "avg_cost_usd": cost / n if n else 0.0,
+        "total_input_tokens": totals["inp"] or 0,
+        "total_output_tokens": totals["out"] or 0,
+        "total_cache_read_tokens": totals["cached"] or 0,
+        "recent": [dict(r) for r in recent],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -641,4 +843,7 @@ def _generate_summary(
         system=_SUMMARY_SYSTEM,
         messages=[{"role": "user", "content": "\n".join(lines)}],
     )
-    return response.content[0].text.strip()
+    block = response.content[0]
+    # The summary call uses a plain text system + user message (no tool use),
+    # so the first content block is always a TextBlock.
+    return block.text.strip() if isinstance(block, anthropic.types.TextBlock) else ""

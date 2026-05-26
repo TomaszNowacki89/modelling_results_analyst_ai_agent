@@ -1,8 +1,8 @@
 """
 Unit tests for leaderboard.py pure-Python builder functions.
 
-Covers _build_colour_distribution and _build_agreement — the two functions
-called out in Backlog #9 — plus _rate as a shared helper.
+Covers _build_colour_distribution and _build_agreement — the two primary
+leaderboard builder functions — plus _rate as a shared helper.
 """
 
 from data.leaderboard import (

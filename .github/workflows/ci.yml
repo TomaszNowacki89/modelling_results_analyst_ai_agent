@@ -31,5 +31,8 @@ jobs:
       - name: flake8
         run: flake8 --max-line-length=120 --extend-ignore=E203,W503 src/ tests/
 
+      - name: mypy
+        run: mypy --ignore-missing-imports --no-strict-optional src/
+
       - name: pytest
         run: pytest

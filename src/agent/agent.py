@@ -8,8 +8,8 @@ pre-done in Python before the LLM is ever called:
 
   1. **Observe** — Pure Python: fetch DB data, compute stats, changes,
      market trend, and a deterministic Python RAG verdict.
-  2. **Think**   — LLM (GPT-4o-mini): receives all pre-computed metrics
-     plus the ``rules.md`` document; returns a structured JSON verdict.
+  2. **Think**   — LLM (Haiku): receives all pre-computed metrics plus the
+     ``rules.md`` document; returns a structured JSON verdict.
   3. **Act**     — Display results, write audit log, finalize session.
 
 Separation of concerns: the Python RAG (``rag.py``) is a *silent
@@ -42,6 +42,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 import config
+from agent.anonymise import anonymise, build_anon_mapping, deanonymise
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
 from data.db_fetcher import ProductionData, fetch_production_data
@@ -108,7 +109,9 @@ class LLMCompanyVerdict(BaseModel):
     Attributes
     ----------
     company :
-        Company name exactly as it appears in the database.
+        Company name exactly as it appears in the database.  During
+        ``think()``, aliases are used in the prompt; ``act()`` always
+        reads deanonymised real names from this field.
     conditions :
         Condition-by-condition boolean breakdown.
     color :
@@ -175,6 +178,13 @@ class AgentState:
         Deterministic Python RAG colours — the silent cross-check.
     llm_decision :
         Populated by ``think()``; ``None`` until then.
+    anon_mapping :
+        Forward mapping ``{real_name: alias}`` built in ``observe()`` and
+        consumed in ``think()`` to anonymise the prompt.  The LLM reasons
+        about aliases throughout; ``act()`` reverses the mapping before any
+        DB write.  Empty dict when anonymisation produced no companies.
+    run_cost_usd :
+        Cumulative estimated USD cost of all LLM calls in this session.
     """
 
     data: ProductionData
@@ -183,6 +193,7 @@ class AgentState:
     trend: MarketTrendAssessment
     python_rag: RAGAssessment
     llm_decision: LLMDecision = field(default=None)
+    anon_mapping: dict = field(default_factory=dict)
     run_cost_usd: float = field(default=0.0)
 
 
@@ -339,12 +350,20 @@ class ModellingAgent:
                 duration_ms=duration_ms,
             )
 
+        # Build a per-session anonymisation mapping so the LLM reasons about
+        # aliases (e.g. "AmberFalcon") rather than real company names.
+        # The shuffled order is used when building the prompt to eliminate
+        # position bias (see anonymise.py for full rationale).
+        company_names = [r.company for r in python_rag.results]
+        anon_mapping, _shuffled = build_anon_mapping(company_names)
+
         return AgentState(
             data=data,
             stats=stats,
             changes=changes,
             trend=trend,
             python_rag=python_rag,
+            anon_mapping=anon_mapping,
         )
 
     # ------------------------------------------------------------------
@@ -392,7 +411,12 @@ class ModellingAgent:
         # Assemble the user-facing portion of the prompt from the pre-computed
         # metric sections plus the rules document.
         # Metrics-only prompt — rules have moved to the system blocks below.
-        prompt = _build_prompt(state)
+        raw_prompt = _build_prompt(state)
+
+        # Apply per-session anonymisation: replace real company names with
+        # random aliases before the prompt leaves Python.  The LLM reasons
+        # about aliases throughout; we reverse the mapping after parsing.
+        prompt = anonymise(raw_prompt, state.anon_mapping)
 
         # ── Prompt caching ────────────────────────────────────────────────
         # The system parameter is a list of content blocks.  Blocks with
@@ -434,7 +458,7 @@ class ModellingAgent:
 
         last_error: Exception | None = None
         for attempt in range(config.LLM_RETRIES):
-            response = self._client.messages.create(
+            response = self._client.messages.create(  # type: ignore[call-overload]
                 model=config.MODEL,
                 max_tokens=4096,
                 temperature=config.LLM_TEMPERATURE,
@@ -462,10 +486,18 @@ class ModellingAgent:
                 f"{config.LLM_RETRIES} attempts"
             ) from last_error
 
+        # Reverse the anonymisation: the LLM responded with aliases in both
+        # the structured ``company`` fields and the free-text narratives.
+        # A JSON round-trip lets us deanonymise everything in one pass.
+        decision = LLMDecision.model_validate_json(
+            deanonymise(decision.model_dump_json(), state.anon_mapping)
+        )
+
         duration_ms = int((time.monotonic() - t) * 1000)
 
         usage = response.usage
         cache_read_tok = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_creation_tok = getattr(usage, "cache_creation_input_tokens", 0) or 0
         regular_in_tok = max(0, usage.input_tokens - cache_read_tok)
         call_cost = (
             regular_in_tok * config.COST_INPUT_PER_MTOK / 1_000_000
@@ -495,11 +527,22 @@ class ModellingAgent:
             self._store.log_llm_call(
                 step_name="think",
                 model=config.MODEL,
+                # Log the anonymised prompt — the anon_mapping column allows
+                # reconstruction of the real prompt during debugging.
                 prompt=prompt,
                 response=decision.model_dump_json(),
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
                 duration_ms=duration_ms,
+                anon_mapping=state.anon_mapping if state.anon_mapping else None,
+            )
+            self._store.log_token_usage(
+                prod_period=state.python_rag.prod_period,
+                input_tokens=regular_in_tok,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=cache_read_tok,
+                cache_creation_tokens=cache_creation_tok,
+                estimated_cost_usd=call_cost,
             )
 
         return decision
@@ -560,7 +603,7 @@ class ModellingAgent:
         print("\n── Client Summary ──")
         print(decision.client_narrative)
 
-        print(f"\n── Cost estimate: ${state.run_cost_usd:.4f} USD ──")
+        print(f"\n── Cost: ${state.run_cost_usd:.4f} USD ──")
         print(f"{'=' * 64}\n")
 
         if self._dry_run:
@@ -638,7 +681,7 @@ class ModellingAgent:
             state, decision, self._client, estimated_cost_usd=state.run_cost_usd
         )
 
-        # ── Agreement-rate alerting (Backlog #21) ─────────────────────────
+        # ── Agreement-rate alerting ────────────────────────────────────────
         # Check whether LLM/Python agreement has declined over the recent
         # window of runs.  A sustained drop is an early signal of LLM drift
         # relative to the deterministic Python rules — useful before it
@@ -875,7 +918,7 @@ def _build_prompt(state: AgentState) -> str:
     """Assemble the user prompt from pre-computed metric blocks only.
 
     The ``rules.md`` document is no longer included here — it has been moved
-    to the system prompt as a ``cache_control: ephemeral`` block (Backlog #23).
+    to the system prompt as a ``cache_control: ephemeral`` block.
     This keeps the user message focused on the per-run data, while the stable
     rules text is served from cache on repeated runs.
 

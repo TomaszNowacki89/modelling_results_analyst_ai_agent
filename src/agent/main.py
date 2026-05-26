@@ -18,8 +18,11 @@ Prompt a human analyst to review verdicts after the run:
 Print the four-level MLOps leaderboard and exit (no LLM call):
     python -m agent.main --leaderboard
 
-Analyse historical patterns and propose amendments to rules.md (Backlog #24):
+Analyse historical patterns and propose amendments to rules.md:
     python -m agent.main --refine-rules
+
+Print token usage and cost statistics from all past sessions:
+    python -m agent.main --usage
 
 The ``--review`` flag activates the Human-in-the-Loop (HITL) path: after
 the agent prints its RAG verdicts, the CLI prompts an analyst to confirm or
@@ -65,7 +68,7 @@ _ENV_BF_END = os.getenv("BACKFILL_END", "").strip()
 _ENV_REVIEWER = os.getenv("REVIEWER_ID", "").strip()
 
 from agent.agent import ModellingAgent  # noqa: E402
-from agent.leaderboard_report import print_leaderboard  # noqa: E402
+from agent.leaderboard_report import print_leaderboard, print_usage_report  # noqa: E402
 from agent.refine_rules import run_refine_rules  # noqa: E402
 from data.db_fetcher import _offset_period  # noqa: E402
 from data.human_feedback import prompt_human_review  # noqa: E402
@@ -90,21 +93,19 @@ def _run_single(
         from data.rag_audit import DB_PATH as AUDIT_DB
 
         if AUDIT_DB.exists():
-            conn = sqlite3.connect(AUDIT_DB)
-            rows = conn.execute(
-                "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
-                (len(llm_verdicts),),
-            ).fetchall()
-            conn.close()
+            with sqlite3.connect(AUDIT_DB) as conn:
+                rows = conn.execute(
+                    "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
+                    (len(llm_verdicts),),
+                ).fetchall()
             python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
 
         prod_period = 0
         if AUDIT_DB.exists():
-            conn = sqlite3.connect(AUDIT_DB)
-            row = conn.execute(
-                "SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            conn.close()
+            with sqlite3.connect(AUDIT_DB) as conn:
+                row = conn.execute(
+                    "SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1"
+                ).fetchone()
             prod_period = row[0] if row else 0
 
         prompt_human_review(
@@ -191,7 +192,7 @@ def main() -> None:
         help=(
             "Run the rules refinement cycle: analyse LLM/Python disagreements "
             "and human overrides, call Sonnet to propose amendments to rules.md, "
-            "then interactively approve or reject each proposal (Backlog #24)."
+            "then interactively approve or reject each proposal."
         ),
     )
     parser.add_argument(
@@ -200,6 +201,14 @@ def main() -> None:
         help=(
             "Run observe + think but skip all DB writes. Useful for testing "
             "the agent without polluting audit logs or the leaderboard."
+        ),
+    )
+    parser.add_argument(
+        "--usage",
+        action="store_true",
+        help=(
+            "Print token usage and cost statistics from all past sessions "
+            "(queries traces.db) and exit. No agent run is performed."
         ),
     )
     args = parser.parse_args()
@@ -254,6 +263,11 @@ def main() -> None:
     # Short-circuit: leaderboard is purely read-only — no LLM call needed.
     if args.leaderboard:
         print_leaderboard()
+        return
+
+    # Short-circuit: usage report is purely read-only — no LLM call needed.
+    if args.usage:
+        print_usage_report()
         return
 
     # Rules refinement: interactive cycle — no agent run, just analysis +
