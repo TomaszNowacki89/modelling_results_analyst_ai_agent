@@ -38,7 +38,7 @@ from enum import Enum
 
 from pydantic import BaseModel
 
-from data.change import ChangeCategory, PeriodChangeAssessment
+from data.change import ChangeCategory, CompanyChange, PeriodChangeAssessment
 from data.stats import (
     CompanyAssessment,
     Direction,
@@ -318,7 +318,7 @@ def _condition2(
 
 
 def _condition3(
-    company_change: "CompanyChangeType",
+    company_change: CompanyChange,
     c1_met: bool,
     c2_met: bool,
     c4_met: bool,
@@ -385,10 +385,6 @@ def _condition3(
         reason=f"Large relative changes on: {', '.join(large)}.",
     )
 
-
-# Deferred import avoids a circular dependency: rag.py ← change.py ← db_fetcher.py.
-# The type alias is used only in the _condition3 signature above.
-from data.change import CompanyChange as CompanyChangeType  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Colour assignment

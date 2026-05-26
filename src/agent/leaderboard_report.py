@@ -18,6 +18,7 @@ Example
 """
 
 from data.leaderboard import Leaderboard, fetch_leaderboard
+from data.session_store import fetch_token_usage_report
 
 # Emoji symbols mapped from the RAG colour string stored in the database.
 # Keeps display logic centralised so changing a symbol only touches this dict.
@@ -238,5 +239,67 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
             print(f"    {from_sym}  →  {to_sym}  :  {ov.count}×")
     else:
         print("\n  No human overrides recorded yet.")
+
+    print(f"\n{'=' * _W}\n")
+
+
+def print_usage_report() -> None:
+    """Print a token-usage and cost summary from all past sessions.
+
+    Queries the ``token_usage`` table in ``traces.db`` and prints:
+      * Aggregate totals (sessions, tokens, cost).
+      * Average cost per session.
+      * A rolling list of the 10 most recent sessions (newest first) showing
+        production period, token breakdown, and per-session cost.
+
+    The ``cache_read_tokens`` figure is the observable signal that Haiku's
+    4,096-token prompt-cache threshold has been crossed; a non-zero value
+    means the stable system-prompt prefix (rules + few-shot) is being served
+    from cache, reducing per-run input costs by ~90 %.
+
+    Examples
+    --------
+    Print the usage report from the CLI:
+        >>> print_usage_report()
+    """
+    report = fetch_token_usage_report()
+
+    print(f"\n{'=' * _W}")
+    print("  Token Usage & Cost Report")
+    print(f"{'=' * _W}")
+
+    if report["total_sessions"] == 0:
+        print("\n  No token usage recorded yet. Run the agent first.\n")
+        print("=" * _W)
+        return
+
+    print(f"\n  Sessions tracked : {report['total_sessions']}")
+    print(f"  Total cost       : ${report['total_cost_usd']:.4f} USD")
+    print(f"  Avg cost/session : ${report['avg_cost_usd']:.4f} USD")
+    print("\n  Cumulative tokens:")
+    print(f"    Input (non-cached) : {report['total_input_tokens']:,}")
+    print(f"    Output             : {report['total_output_tokens']:,}")
+    cache_tok = report["total_cache_read_tokens"]
+    cache_label = (
+        f"{cache_tok:,}" if cache_tok else "0  (cache threshold not yet crossed)"
+    )
+    print(f"    Cache reads        : {cache_label}")
+
+    print(f"\n{'─' * _W}")
+    print("  Recent sessions (newest first):")
+    print(
+        f"  {'Period':<8}  {'In tok':>8}  {'Out tok':>8}  {'Cached':>8}  {'Cost USD':>10}  Session"
+    )
+    print(f"  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 8}  {'─' * 10}  {'─' * 12}")
+    for row in report["recent"]:
+        period = str(row.get("prod_period") or "—")
+        inp = row.get("input_tokens", 0)
+        out = row.get("output_tokens", 0)
+        cached = row.get("cache_read_tokens", 0)
+        cost = row.get("estimated_cost_usd", 0.0)
+        sid = row.get("session_id", "")
+        print(
+            f"  {period:<8}  {inp:>8,}  {out:>8,}  {cached:>8,}  {cost:>10.4f}  {sid}"
+        )
 
     print(f"\n{'=' * _W}\n")

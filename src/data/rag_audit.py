@@ -23,8 +23,8 @@ Table: ``rag_audit``
 The ``agreed`` column is denormalised (could be computed from the colours)
 but is stored explicitly for fast aggregate queries in the leaderboard.
 
-Agreement-rate alerting (Backlog #21)
---------------------------------------
+Agreement-rate alerting
+-----------------------
 ``check_agreement_alert()`` examines the ``agreed`` column across the most
 recent N rows (configurable window) and emits a console warning when the
 LLM/Python agreement rate falls below a configurable threshold.
@@ -34,8 +34,8 @@ signal that the LLM's reasoning has drifted from the deterministic Python
 rules — either because the rules.md was edited, the underlying data
 distribution shifted, or the model began interpreting a rule differently.
 Catching this drift early (before it accumulates into unreliable verdicts)
-allows analysts to trigger the ``--refine-rules`` cycle (Backlog #24) or
-investigate specific periods in the period-analysis notebook (Backlog #27).
+allows analysts to trigger the ``--refine-rules`` cycle or investigate
+specific periods in the period-analysis notebook.
 
 Configuration (via .env or environment variables):
   AGREEMENT_ALERT_THRESHOLD — float 0–1, default 0.70 (70 %)
