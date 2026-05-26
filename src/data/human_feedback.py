@@ -160,6 +160,58 @@ def log_human_review(
     conn.close()
 
 
+def fetch_recent_overrides(n: int = 5, db_path: Path = SESSION_DB) -> list[dict]:
+    """Return the N most recent cases where an analyst changed the LLM's verdict.
+
+    Only rows with ``override = 1`` are returned — agreed verdicts carry no
+    correction signal for the LLM.  Results are ordered newest-first so the
+    most recent analyst judgement appears first in the few-shot block.
+
+    Parameters
+    ----------
+    n :
+        Maximum number of overrides to return (default 5).
+    db_path :
+        Path to the session SQLite database.
+
+    Returns
+    -------
+    list[dict]
+        Each dict has keys: prod_period, company, llm_color, human_color,
+        reasoning, confidence.  Empty list if no overrides exist yet.
+
+    Examples
+    --------
+    >>> overrides = fetch_recent_overrides(n=3)
+    >>> overrides[0]["llm_color"]   # e.g. "green"
+    'green'
+    >>> overrides[0]["human_color"] # e.g. "yellow"
+    'yellow'
+    """
+    _ensure_table(db_path)
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute(
+        """SELECT prod_period, company, llm_color, human_color, reasoning, confidence
+           FROM human_reviews
+           WHERE override = 1
+           ORDER BY reviewed_at DESC
+           LIMIT ?""",
+        (n,),
+    ).fetchall()
+    conn.close()
+    return [
+        {
+            "prod_period": r[0],
+            "company":     r[1],
+            "llm_color":   r[2],
+            "human_color": r[3],
+            "reasoning":   r[4] or "",
+            "confidence":  r[5],
+        }
+        for r in rows
+    ]
+
+
 def prompt_human_review(
     session_id:      str,
     prod_period:     int,
