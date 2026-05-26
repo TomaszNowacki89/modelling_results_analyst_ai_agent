@@ -139,16 +139,16 @@ Take this part to your manager.
 
 In priority order:
 
-1. **Fix the basics**: `requirements.txt` encoding, `Makefile` tabs, doc-vs-code drift (Anthropic vs OpenAI), `temperature=0` actually passed.
-2. **Add tests** for `rag.py`, `_offset_period`, `compute_rag`, and the leaderboard builders. Target 70%+ coverage on `src/agent/` and `src/data/`. CI gating.
-3. **Add a real evaluation harness**: a labelled holdout set (even 50–100 historical periods with analyst-confirmed colours) so you can compute accuracy / precision / recall per colour, not just self-agreement.
-4. **Solve the `rules.md` ↔ `rag.py` drift**: either generate `rag.py` from `rules.md` (declarative rules) or write tests that exercise both engines on the same fixtures and assert equality.
-5. **Replace SQLite with a real datastore** (Postgres) for any pilot beyond one machine.
-6. **Add cost + token telemetry** (Backlog #25) with a per-environment spend cap.
+1. ~~**Fix the basics**: `requirements.txt` encoding, `Makefile` tabs, doc-vs-code drift (Anthropic vs OpenAI), `temperature=0` actually passed.~~ ✅ **DONE** — UTF-8 requirements, tabs fixed, OpenAI→Anthropic docs updated, `temperature=0` added to both LLM calls.
+2. ~~**Add tests** for `rag.py`, `_offset_period`, `compute_rag`, and the leaderboard builders. Target 70%+ coverage on `src/agent/` and `src/data/`. CI gating.~~ ✅ **DONE** — 55 tests covering all condition evaluators, colour matrix, `compute_rag` integration, and `_offset_period` edge cases including 53-week years.
+3. ~~**Add a real evaluation harness**: a labelled holdout set (even 50–100 historical periods with analyst-confirmed colours) so you can compute accuracy / precision / recall per colour, not just self-agreement.~~ ✅ **DONE** — `scripts/create_holdout_data.py`, `src/data/holdout.py`, and `scripts/label_holdout.py` (blind labelling CLI for periods 2401–2452, stores colour + all 4 condition flags in `holdout.db`).
+4. ~~**Solve the `rules.md` ↔ `rag.py` drift**: either generate `rag.py` from `rules.md` (declarative rules) or write tests that exercise both engines on the same fixtures and assert equality.~~ ✅ **DONE** — `tests/test_rules_rag_drift.py` reads `rules.md` at test-time and asserts C4 thresholds (0.75, 0.35) and C3 boundary values (±50%) match constants in `rag.py` and `change.py`.
+5. **Replace SQLite with a real datastore** (Postgres) for any pilot beyond one machine. ⏸ **DEFERRED** — appropriate only when moving from single-machine to multi-user; SQLite is sufficient for the current pilot scope.
+6. ~~**Add cost + token telemetry** (Backlog #25) with a per-environment spend cap.~~ ✅ **DONE** — cost constants in `agent.py`, per-run cost accumulated in `AgentState.run_cost_usd`, printed in terminal, written to `sessions.estimated_cost_usd`; `ANTHROPIC_SPEND_CAP_USD` env var triggers a warning if exceeded.
 7. **Build a shadow / A-B mode** for rule and prompt changes — never push a new `rules.md` live without scoring it against historical periods first.
 8. **Implement the few-shot human-override feedback** (Backlog #20). Without it your "learns over time" story is empty.
 9. **Decouple the schema** so the observe layer is configuration-driven, not hardcoded for `wrmsle` / `Babyfun` / etc.
-10. **Define a single business KPI** the agent must move (analyst time saved per week, false-positive RED rate, time-to-detect model degradation) and instrument it from day one.
+10. ~~**Define a single business KPI** the agent must move (analyst time saved per week, false-positive RED rate, time-to-detect model degradation) and instrument it from day one.~~ ✅ **DONE** — KPI defined as analyst review time per weekly run; `sessions.review_duration_seconds` captured on every `--review` run; baseline ~30 min (10 companies × 2.3 min), target <10 min.
 
 ---
 

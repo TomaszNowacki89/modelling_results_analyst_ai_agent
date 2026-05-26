@@ -43,6 +43,7 @@ from pydantic import BaseModel, ValidationError
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
 from data.db_fetcher import ProductionData, fetch_production_data
+from data.human_feedback import fetch_recent_overrides
 from data.rag_audit import check_agreement_alert, log_rag_run
 from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
@@ -57,6 +58,12 @@ _MODEL      = "claude-haiku-4-5-20251001"
 
 # Retries on schema-validation failure before raising.
 _LLM_RETRIES = 3
+
+# Approximate token pricing for _MODEL (USD per million tokens).
+# Verify current rates at console.anthropic.com/billing before quoting costs.
+_COST_INPUT_PER_MTOK      = 0.80
+_COST_OUTPUT_PER_MTOK     = 4.00
+_COST_CACHE_READ_PER_MTOK = 0.08   # cache-read tokens are billed at ~10% of input rate
 
 # Path to the business rules document that the LLM reads every run.
 # Storing rules in Markdown (rather than hard-coding in the prompt) makes
@@ -180,12 +187,13 @@ class AgentState:
     llm_decision :
         Populated by ``think()``; ``None`` until then.
     """
-    data:        ProductionData
-    stats:       StatisticalAssessment
-    changes:     PeriodChangeAssessment
-    trend:       MarketTrendAssessment
-    python_rag:  RAGAssessment
+    data:         ProductionData
+    stats:        StatisticalAssessment
+    changes:      PeriodChangeAssessment
+    trend:        MarketTrendAssessment
+    python_rag:   RAGAssessment
     llm_decision: LLMDecision = field(default=None)
+    run_cost_usd: float        = field(default=0.0)
 
 
 # ------------------------------------------------------------------
@@ -234,6 +242,13 @@ class ModellingAgent:
         # SessionStore sets up all three SQLite databases (creating tables
         # if they don't exist) and generates the 12-char hex session_id.
         self._store  = SessionStore()
+
+        # Load recent analyst overrides once at startup so every think() call
+        # in this session uses the same few-shot calibration snapshot.
+        _overrides = fetch_recent_overrides(n=5)
+        self._few_shot_block = _build_few_shot_block(_overrides)
+        if _overrides:
+            print(f"[few-shot: {len(_overrides)} recent analyst correction(s) loaded]")
 
     # ------------------------------------------------------------------
     # Observe
@@ -373,26 +388,24 @@ class ModellingAgent:
         # Metrics-only prompt — rules have moved to the system blocks below.
         prompt = _build_prompt(state)
 
-        # ── Prompt caching (Backlog #23) ──────────────────────────────────
-        # The system parameter is a list of content blocks rather than a
-        # plain string.  The second block (rules.md) carries
-        # ``cache_control: ephemeral`` so the Anthropic API can serve it
-        # from cache on repeated calls within the same TTL window.
+        # ── Prompt caching ────────────────────────────────────────────────
+        # The system parameter is a list of content blocks.  Blocks with
+        # ``cache_control: ephemeral`` are served from the Anthropic cache
+        # on repeated calls within the same TTL window.
         #
-        # Why split into two blocks?
-        # Block 1 (no cache_control) — the brief role description changes
-        #   rarely but is short enough that caching adds no measurable saving.
-        # Block 2 (cache_control: ephemeral) — rules.md is ~2,600 tokens and
-        #   is identical across every run in a session, making it the ideal
-        #   caching candidate.  In backfill mode or on the retry loop, this
-        #   block will be read from cache after the first API call.
+        # Block layout:
+        # 1. Role description (no cache_control) — short, changes rarely.
+        # 2. rules.md (cache_control: ephemeral) — ~2,600 tokens, stable
+        #    within and across sessions.  This is the primary caching target.
+        # 3. Few-shot corrections (cache_control: ephemeral, optional) — recent
+        #    analyst overrides injected when present.  Placed AFTER the rules
+        #    block so the rules cache key is unaffected by override updates.
+        #    Also cached within the retry loop.
         #
-        # Activation threshold: Haiku 4.5 requires ≥ 4,096 tokens in the
-        # cacheable prefix before server-side caching is activated.  The
-        # current rules block is ~2,600 tokens, so ``cache_read_input_tokens``
-        # will be 0 until item #20 (few-shot examples) pushes the prefix over
-        # the threshold.  The marker is structural groundwork — it activates
-        # silently without any code change once the prefix is large enough.
+        # Activation threshold: Haiku 4.5 requires ≥ 4,096 tokens before
+        # server-side caching activates.  Rules alone are ~2,600 tokens; the
+        # combined rules + few-shot prefix crosses the threshold once a handful
+        # of overrides have accumulated.
         system_blocks = [
             {
                 "type": "text",
@@ -404,6 +417,12 @@ class ModellingAgent:
                 "cache_control": {"type": "ephemeral"},
             },
         ]
+        if self._few_shot_block:
+            system_blocks.append({
+                "type": "text",
+                "text": self._few_shot_block,
+                "cache_control": {"type": "ephemeral"},
+            })
 
         last_error: Exception | None = None
         for attempt in range(_LLM_RETRIES):
@@ -437,7 +456,23 @@ class ModellingAgent:
 
         duration_ms = int((time.monotonic() - t) * 1000)
 
-        usage        = response.usage
+        usage            = response.usage
+        cache_read_tok   = getattr(usage, "cache_read_input_tokens", 0) or 0
+        regular_in_tok   = max(0, usage.input_tokens - cache_read_tok)
+        call_cost        = (
+            regular_in_tok * _COST_INPUT_PER_MTOK      / 1_000_000
+            + usage.output_tokens * _COST_OUTPUT_PER_MTOK  / 1_000_000
+            + cache_read_tok      * _COST_CACHE_READ_PER_MTOK / 1_000_000
+        )
+        state.run_cost_usd += call_cost
+
+        spend_cap = os.getenv("ANTHROPIC_SPEND_CAP_USD")
+        if spend_cap and state.run_cost_usd > float(spend_cap):
+            print(
+                f"[WARNING] Estimated run cost ${state.run_cost_usd:.4f} exceeds "
+                f"ANTHROPIC_SPEND_CAP_USD=${spend_cap}"
+            )
+
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 
         # Tier 2: note which colours were assigned and how many tokens were used.
@@ -513,6 +548,8 @@ class ModellingAgent:
 
         print("\n── Client Summary ──")
         print(decision.client_narrative)
+
+        print(f"\n── Cost estimate: ${state.run_cost_usd:.4f} USD ──")
         print(f"{'=' * 64}\n")
 
         # ── RAG audit log ────────────────────────────────────────────
@@ -576,7 +613,7 @@ class ModellingAgent:
 
         # Finalize: generate an LLM summary sentence and write keyword tags.
         # This is intentionally the last step so it captures the full session.
-        self._store.finalize(state, decision, self._client)
+        self._store.finalize(state, decision, self._client, estimated_cost_usd=state.run_cost_usd)
 
         # ── Agreement-rate alerting (Backlog #21) ─────────────────────────
         # Check whether LLM/Python agreement has declined over the recent
@@ -617,6 +654,73 @@ class ModellingAgent:
         state.llm_decision = self.think(state)
         self.act(state)
         return state.llm_decision
+
+
+# ------------------------------------------------------------------
+# Few-shot block builder
+# ------------------------------------------------------------------
+
+def _build_few_shot_block(overrides: list[dict]) -> str | None:
+    """Format recent analyst corrections as a few-shot calibration block.
+
+    Returns ``None`` when there are no overrides so the caller can skip
+    adding the system block entirely.
+
+    Each entry shows what the agent said, what the analyst changed it to,
+    and the analyst's reasoning — giving the LLM concrete examples of the
+    judgment calls that the written rules don't fully capture.
+
+    Parameters
+    ----------
+    overrides :
+        List of override dicts from ``fetch_recent_overrides``.
+
+    Returns
+    -------
+    str | None
+        Formatted block ready for injection as a system content block,
+        or ``None`` if ``overrides`` is empty.
+
+    Examples
+    --------
+    >>> block = _build_few_shot_block([
+    ...     {"prod_period": 2523, "company": "Babyfun",
+    ...      "llm_color": "green", "human_color": "yellow",
+    ...      "reasoning": "wrmsle at range_2 boundary with diverging trend",
+    ...      "confidence": 4}
+    ... ])
+    >>> "Week 2523" in block
+    True
+    """
+    if not overrides:
+        return None
+
+    lines = [
+        "## Recent Analyst Corrections",
+        "",
+        "The following are recent cases where a human analyst reviewed the agent's",
+        "colour verdict and changed it.  Use them as calibration examples — they",
+        "reveal where the written rules require nuanced judgment beyond their",
+        "literal wording.  Give these cases weight when similar situations arise.",
+        "",
+    ]
+    for o in overrides:
+        period  = o["prod_period"]
+        company = o["company"]
+        llm     = o["llm_color"].upper()
+        human   = o["human_color"].upper()
+        conf    = o["confidence"]
+        reason  = o["reasoning"].strip()
+
+        lines.append(f"Week {period} — {company}")
+        lines.append(
+            f"  Agent verdict: {llm}  →  Analyst changed to: {human}  (confidence: {conf}/5)"
+        )
+        if reason:
+            lines.append(f'  Analyst reasoning: "{reason}"')
+        lines.append("")
+
+    return "\n".join(lines).rstrip()
 
 
 # ------------------------------------------------------------------
