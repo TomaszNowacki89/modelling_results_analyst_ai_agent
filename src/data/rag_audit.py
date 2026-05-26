@@ -139,9 +139,6 @@ def log_rag_run(
     python_by_company = {r["company"]: r for r in python_results}
     now               = datetime.now(timezone.utc).isoformat()
 
-    conn = sqlite3.connect(db_path)
-    _ensure_db(conn)
-
     rows = []
     for llm in llm_results:
         company = llm["company"]
@@ -152,28 +149,25 @@ def log_rag_run(
             company,
             llm["color"],
             py.get("color", "unknown"),
-            # Store the agreement flag as an integer (1/0) so SQL COUNT and
-            # SUM aggregates work natively without a CASE expression.
             int(llm["color"] == py.get("color")),
             llm.get("justification"),
             py.get("justification"),
-            # Serialise the conditions dicts as JSON strings; SQLite has no
-            # native dict type, but JSON strings are queryable via json_extract().
             json.dumps(llm.get("conditions", {})),
             json.dumps(py.get("conditions", {})),
         ))
 
-    conn.executemany(
-        """INSERT INTO rag_audit
-           (logged_at, prod_period, company,
-            llm_color, python_color, agreed,
-            llm_justification, python_justification,
-            llm_conditions, python_conditions)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        rows,
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        _ensure_db(conn)
+        conn.executemany(
+            """INSERT INTO rag_audit
+               (logged_at, prod_period, company,
+                llm_color, python_color, agreed,
+                llm_justification, python_justification,
+                llm_conditions, python_conditions)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        conn.commit()
 
 
 def check_agreement_alert(
@@ -242,14 +236,11 @@ def check_agreement_alert(
         # Database has not been created yet — no data to evaluate.
         return False
 
-    conn = sqlite3.connect(db_path)
-    rows = conn.execute(
-        # ORDER BY id DESC to get the most recent rows, then wrap in a
-        # sub-select so we can count agreement on exactly the last N rows.
-        "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
-        (window,),
-    ).fetchall()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
+            (window,),
+        ).fetchall()
 
     if len(rows) < 2:
         # Not enough history to make a meaningful assessment.

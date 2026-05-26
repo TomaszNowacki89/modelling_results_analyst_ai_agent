@@ -71,12 +71,12 @@ from data.db_fetcher import _offset_period
 from data.human_feedback import prompt_human_review
 
 
-def _run_single(period: int | None, review: bool, reviewer_id: str | None = None) -> None:
+def _run_single(period: int | None, review: bool, reviewer_id: str | None = None, dry_run: bool = False) -> None:
     """Run one full agent cycle for ``period`` (or the current period if None)."""
-    agent    = ModellingAgent()
+    agent    = ModellingAgent(dry_run=dry_run)
     decision = agent.run(period=period)
 
-    if review:
+    if review and not dry_run:
         llm_verdicts    = [{"company": v.company, "color": v.color.value} for v in decision.verdicts]
         python_verdicts = []
 
@@ -184,6 +184,14 @@ def main() -> None:
             "then interactively approve or reject each proposal (Backlog #24)."
         ),
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Run observe + think but skip all DB writes. Useful for testing "
+            "the agent without polluting audit logs or the leaderboard."
+        ),
+    )
     args = parser.parse_args()
 
     # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
@@ -250,12 +258,12 @@ def main() -> None:
             print(f"\n{'─' * 40}")
             print(f"  Backfilling period {p} ...")
             print(f"{'─' * 40}")
-            _run_single(period=p, review=False, reviewer_id=None)
+            _run_single(period=p, review=False, reviewer_id=None, dry_run=args.dry_run)
         print(f"\nBackfill complete. {len(periods)} period(s) written to the database.")
         return
 
     # Single-period mode (default: current week - 1, or --period override).
-    _run_single(period=args.period, review=args.review, reviewer_id=reviewer_id)
+    _run_single(period=args.period, review=args.review, reviewer_id=reviewer_id, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

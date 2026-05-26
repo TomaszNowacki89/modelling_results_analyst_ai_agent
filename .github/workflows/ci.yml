@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: black
+        run: black --check src/ tests/
+
+      - name: isort
+        run: isort --check --profile black src/ tests/
+
+      - name: flake8
+        run: flake8 --max-line-length=120 --extend-ignore=E203,W503 src/ tests/
+
+      - name: pytest
+        run: pytest

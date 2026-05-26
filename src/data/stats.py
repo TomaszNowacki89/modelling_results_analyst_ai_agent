@@ -329,50 +329,47 @@ def fetch_statistical_assessment(
         _offset_period(prod_period, -(i + 1)) for i in range(weeks)
     )
 
-    conn = sqlite3.connect(db_path)
-    cur  = conn.cursor()
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.cursor()
 
-    # Build the IN clause dynamically because SQLite doesn't support arrays.
-    # The number of ``?`` placeholders must match len(historical_periods).
-    placeholders = ",".join("?" * len(historical_periods))
-    cur.execute(
-        f"""SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
-            FROM modelling_results
-            WHERE period IN ({placeholders})
-            ORDER BY company_name, period""",
-        historical_periods,
-    )
+        # Build the IN clause dynamically because SQLite doesn't support arrays.
+        placeholders = ",".join("?" * len(historical_periods))
+        cur.execute(
+            f"""SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
+                FROM modelling_results
+                WHERE period IN ({placeholders})
+                ORDER BY company_name, period""",
+            historical_periods,
+        )
 
-    # Accumulate each metric into a list per company so statistics.mean /
-    # statistics.stdev can operate on the full window at once.
-    hist_by_company: dict[str, dict[str, list[float]]] = {}
-    for company, toys_sold, wrmsle, ids, wpse, wpse_total in cur.fetchall():
-        bucket = hist_by_company.setdefault(company, {m: [] for m in _METRICS})
-        bucket["toys_sold"].append(float(toys_sold))
-        bucket["wrmsle"].append(wrmsle)
-        bucket["input_data_share"].append(ids)
-        bucket["wpse"].append(wpse)
-        bucket["wpse_total"].append(wpse_total)
+        # Accumulate each metric into a list per company so statistics.mean /
+        # statistics.stdev can operate on the full window at once.
+        hist_by_company: dict[str, dict[str, list[float]]] = {}
+        for company, toys_sold, wrmsle, ids, wpse, wpse_total in cur.fetchall():
+            bucket = hist_by_company.setdefault(company, {m: [] for m in _METRICS})
+            bucket["toys_sold"].append(float(toys_sold))
+            bucket["wrmsle"].append(wrmsle)
+            bucket["input_data_share"].append(ids)
+            bucket["wpse"].append(wpse)
+            bucket["wpse_total"].append(wpse_total)
 
-    # Fetch the production-period row separately so we compare *current*
-    # values against the *historical* baseline, not against themselves.
-    cur.execute(
-        """SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
-           FROM modelling_results WHERE period = ?""",
-        (prod_period,),
-    )
-    current_by_company = {
-        row[0]: {
-            "toys_sold":        float(row[1]),
-            "wrmsle":           row[2],
-            "input_data_share": row[3],
-            "wpse":             row[4],
-            "wpse_total":       row[5],
+        # Fetch the production-period row separately so we compare *current*
+        # values against the *historical* baseline, not against themselves.
+        cur.execute(
+            """SELECT company_name, toys_sold, wrmsle, input_data_share, wpse, wpse_total
+               FROM modelling_results WHERE period = ?""",
+            (prod_period,),
+        )
+        current_by_company = {
+            row[0]: {
+                "toys_sold":        float(row[1]),
+                "wrmsle":           row[2],
+                "input_data_share": row[3],
+                "wpse":             row[4],
+                "wpse_total":       row[5],
+            }
+            for row in cur.fetchall()
         }
-        for row in cur.fetchall()
-    }
-
-    conn.close()
 
     # Dict-comprehension unpacking: ``**{metric: _assess(...) for metric in _METRICS}``
     # feeds all five MetricAssessment keyword arguments to CompanyAssessment

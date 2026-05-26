@@ -40,6 +40,7 @@ from pathlib import Path
 import anthropic
 from pydantic import BaseModel, ValidationError
 
+import config
 from agent.rag import RAGAssessment, RAGColor, compute_rag
 from data.change import PeriodChangeAssessment, compute_period_change
 from data.db_fetcher import ProductionData, fetch_production_data
@@ -53,27 +54,10 @@ from dotenv import load_dotenv
 # Load environment variables from .env file
 load_dotenv()
 
-# claude-haiku-4-5: fast and cost-efficient, equivalent tier to gpt-4o-mini.
-_MODEL      = "claude-haiku-4-5-20251001"
-
-# Retries on schema-validation failure before raising.
-_LLM_RETRIES = 3
-
-# Approximate token pricing for _MODEL (USD per million tokens).
-# Verify current rates at console.anthropic.com/billing before quoting costs.
-_COST_INPUT_PER_MTOK      = 0.80
-_COST_OUTPUT_PER_MTOK     = 4.00
-_COST_CACHE_READ_PER_MTOK = 0.08   # cache-read tokens are billed at ~10% of input rate
-
 # Path to the business rules document that the LLM reads every run.
 # Storing rules in Markdown (rather than hard-coding in the prompt) makes
 # them editable by non-engineers without touching Python source.
 _RULES_PATH = Path(__file__).parent / "rules.md"
-
-# Number of historical weeks used to build the statistical baseline.
-# 26 weeks = one full half-year, capturing both seasonal peaks (Children's
-# Day in week 22, Christmas in week 51).
-_STAT_WEEKS = 26
 
 # Display symbols for each RAG colour used when printing to the terminal.
 _RAG_SYMBOL = {
@@ -222,7 +206,7 @@ class ModellingAgent:
         >>> agent.act(state)
     """
 
-    def __init__(self) -> None:
+    def __init__(self, dry_run: bool = False) -> None:
         """Initialise the Anthropic client, load rules, and create a new session store.
 
         ``max_retries=3`` means transient HTTP errors (rate-limit 429, network
@@ -233,7 +217,8 @@ class ModellingAgent:
         KeyError
             If the ``ANTHROPIC_API_KEY`` environment variable is not set.
         """
-        self._client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3)
+        self._dry_run = dry_run
+        self._client  = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3)
 
         # Read the entire rules document into memory once at startup so
         # every call to think() uses the same snapshot for the session.
@@ -298,7 +283,7 @@ class ModellingAgent:
         t  = time.monotonic()
 
         data       = fetch_production_data(prod_period=period)
-        stats      = fetch_statistical_assessment(weeks=_STAT_WEEKS, prod_period=period)
+        stats      = fetch_statistical_assessment(weeks=config.STAT_WEEKS, prod_period=period)
         changes    = compute_period_change(data)
         trend      = compute_market_trend(data)
         python_rag = compute_rag(stats, changes, trend)
@@ -311,30 +296,31 @@ class ModellingAgent:
 
         # Register the session now that we know which production period
         # we are reviewing; this writes the row to sessions table in session.db.
-        session_id = self._store.start(prod_period)
-        print(f"[session: {session_id}]")
+        if self._dry_run:
+            print(f"[dry-run] observe — period {prod_period} (no DB writes)")
+        else:
+            session_id = self._store.start(prod_period)
+            print(f"[session: {session_id}]")
 
         companies = ", ".join(r.company for r in python_rag.results)
 
-        # Tier 2 log: lightweight one-line summary for quick querying.
-        self._store.log_step(
-            "observe", t0,
-            f"Fetched data for period {prod_period}. Companies: {companies}.",
-        )
-
-        # Tier 3 log: full I/O payload for debugging and audit.
-        self._store.log_trace(
-            "observe",
-            input_data  = {"prod_period": prod_period, "stat_weeks": _STAT_WEEKS},
-            output_data = {
-                "companies": companies,
-                "market_change_pct": trend.market_change_pct,
-                # Flatten the RAG results into {company: colour_string} for
-                # easy comparison later without deserialising Pydantic models.
-                "python_rag": {r.company: r.color.value for r in python_rag.results},
-            },
-            duration_ms = duration_ms,
-        )
+        if not self._dry_run:
+            # Tier 2 log: lightweight one-line summary for quick querying.
+            self._store.log_step(
+                "observe", t0,
+                f"Fetched data for period {prod_period}. Companies: {companies}.",
+            )
+            # Tier 3 log: full I/O payload for debugging and audit.
+            self._store.log_trace(
+                "observe",
+                input_data  = {"prod_period": prod_period, "stat_weeks": config.STAT_WEEKS},
+                output_data = {
+                    "companies": companies,
+                    "market_change_pct": trend.market_change_pct,
+                    "python_rag": {r.company: r.color.value for r in python_rag.results},
+                },
+                duration_ms = duration_ms,
+            )
 
         return AgentState(
             data=data, stats=stats, changes=changes,
@@ -352,7 +338,7 @@ class ModellingAgent:
         ``submit_rag_decision``, whose ``input_schema`` is the
         ``LLMDecision`` JSON schema.  The model must populate the tool
         input — it cannot return free text.  A retry loop (up to
-        ``_LLM_RETRIES``) re-attempts on ``ValidationError``.
+        ``config.LLM_RETRIES``) re-attempts on ``ValidationError``.
 
         ``temperature=0`` makes the output deterministic for a fixed prompt:
         running the same week twice should produce the same colours.
@@ -425,11 +411,11 @@ class ModellingAgent:
             })
 
         last_error: Exception | None = None
-        for attempt in range(_LLM_RETRIES):
+        for attempt in range(config.LLM_RETRIES):
             response = self._client.messages.create(
-                model       = _MODEL,
+                model       = config.MODEL,
                 max_tokens  = 4096,
-                temperature = 0,
+                temperature = config.LLM_TEMPERATURE,
                 system      = system_blocks,
                 tools       = [{
                     "name":         "submit_rag_decision",
@@ -451,7 +437,7 @@ class ModellingAgent:
         else:
             raise RuntimeError(
                 f"LLM failed to return a valid structured response after "
-                f"{_LLM_RETRIES} attempts"
+                f"{config.LLM_RETRIES} attempts"
             ) from last_error
 
         duration_ms = int((time.monotonic() - t) * 1000)
@@ -460,9 +446,9 @@ class ModellingAgent:
         cache_read_tok   = getattr(usage, "cache_read_input_tokens", 0) or 0
         regular_in_tok   = max(0, usage.input_tokens - cache_read_tok)
         call_cost        = (
-            regular_in_tok * _COST_INPUT_PER_MTOK      / 1_000_000
-            + usage.output_tokens * _COST_OUTPUT_PER_MTOK  / 1_000_000
-            + cache_read_tok      * _COST_CACHE_READ_PER_MTOK / 1_000_000
+            regular_in_tok * config.COST_INPUT_PER_MTOK      / 1_000_000
+            + usage.output_tokens * config.COST_OUTPUT_PER_MTOK  / 1_000_000
+            + cache_read_tok      * config.COST_CACHE_READ_PER_MTOK / 1_000_000
         )
         state.run_cost_usd += call_cost
 
@@ -475,25 +461,21 @@ class ModellingAgent:
 
         verdicts_str = ", ".join(f"{v.company}:{v.color.value}" for v in decision.verdicts)
 
-        # Tier 2: note which colours were assigned and how many tokens were used.
-        self._store.log_step(
-            "think", t0,
-            f"LLM assigned colours: {verdicts_str}. "
-            f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out.",
-        )
-
-        # Tier 3: store the full prompt and raw JSON response for replay /
-        # fine-tuning analysis.  model_dump_json() converts the Pydantic
-        # object back to a compact JSON string for storage.
-        self._store.log_llm_call(
-            step_name     = "think",
-            model         = _MODEL,
-            prompt        = prompt,
-            response      = decision.model_dump_json(),
-            input_tokens  = usage.input_tokens,
-            output_tokens = usage.output_tokens,
-            duration_ms   = duration_ms,
-        )
+        if not self._dry_run:
+            self._store.log_step(
+                "think", t0,
+                f"LLM assigned colours: {verdicts_str}. "
+                f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out.",
+            )
+            self._store.log_llm_call(
+                step_name     = "think",
+                model         = config.MODEL,
+                prompt        = prompt,
+                response      = decision.model_dump_json(),
+                input_tokens  = usage.input_tokens,
+                output_tokens = usage.output_tokens,
+                duration_ms   = duration_ms,
+            )
 
         return decision
 
@@ -551,6 +533,10 @@ class ModellingAgent:
 
         print(f"\n── Cost estimate: ${state.run_cost_usd:.4f} USD ──")
         print(f"{'=' * 64}\n")
+
+        if self._dry_run:
+            print("[dry-run] act — skipping all DB writes")
+            return
 
         # ── RAG audit log ────────────────────────────────────────────
         # Flatten Pydantic objects to plain dicts so log_rag_run stays

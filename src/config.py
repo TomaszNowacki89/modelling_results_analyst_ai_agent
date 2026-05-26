@@ -1,0 +1,25 @@
+# Central configuration — single source of truth for model IDs, pricing, and tuning parameters.
+# Import from here rather than hard-coding values in individual modules.
+
+# Primary agent model: Haiku 4.5 is fast and cost-efficient for structured-output RAG verdicts.
+MODEL = "claude-haiku-4-5-20251001"
+
+# Summary generation (cheap one-paragraph call at the end of each session).
+SUMMARY_MODEL   = "claude-haiku-4-5-20251001"
+SUMMARY_TOKENS  = 150
+
+# Number of historical weeks used to build the statistical baseline.
+# 26 weeks = one full half-year, capturing both seasonal peaks.
+STAT_WEEKS = 26
+
+# Retries on schema-validation failure before raising.
+LLM_RETRIES = 3
+
+# Temperature=0 makes LLM output deterministic for a fixed prompt.
+LLM_TEMPERATURE = 0
+
+# Approximate token pricing for MODEL (USD per million tokens).
+# Verify current rates at console.anthropic.com/billing before quoting costs.
+COST_INPUT_PER_MTOK      = 0.80
+COST_OUTPUT_PER_MTOK     = 4.00
+COST_CACHE_READ_PER_MTOK = 0.08   # cache-read tokens are billed at ~10% of input rate

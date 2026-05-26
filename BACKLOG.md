@@ -17,15 +17,15 @@
 6. Unit tests for `rag.py` — cover all colour paths: 0/1/2/3/4 conditions not met, green override, special_yellow vs red (most critical logic in the project).
 7. Unit tests for `_offset_period()` in `db_fetcher.py` — year-boundary wrapping is subtle and currently untested.
 8. Unit tests for `compute_rag()` end-to-end with fixture `StatisticalAssessment` / `PeriodChangeAssessment` objects.
-9. Unit tests for `_build_colour_distribution()` and `_build_agreement()` in `leaderboard.py`.
+9. ~~Unit tests for `_build_colour_distribution()` and `_build_agreement()` in `leaderboard.py`.~~ ✅ **Done** — `tests/test_leaderboard.py`; 19 tests covering `_rate`, `_build_colour_distribution` (empty, mixed, canonical order, unknown colour), and `_build_agreement` (LLM/Python and human agreement, overrides, None-when-no-reviews).
 
 ---
 
 ## P3 — Dependencies & tooling
-10. Rewrite `requirements.txt` as a hand-curated minimal set: `openai`, `pydantic`, `python-dotenv` (runtime) + `black`, `isort`, `flake8`, `mypy`, `pytest` (dev). Split into `requirements.txt` / `requirements-dev.txt`.
-11. Fix UTF-16 encoding of `requirements.txt` — it will break `pip install -r` on most systems.
-12. Add GitHub Actions CI workflow: lint (`black --check`, `isort --check`, `flake8`) + `pytest` on every PR.
-13. Standardise env var name from `OPEN_AI_API_KEY` → `OPENAI_API_KEY` (the SDK's own default).
+10. ~~Rewrite `requirements.txt` as a hand-curated minimal set: `openai`, `pydantic`, `python-dotenv` (runtime) + `black`, `isort`, `flake8`, `mypy`, `pytest` (dev). Split into `requirements.txt` / `requirements-dev.txt`.~~ ✅ **Done** — already split into `requirements.txt` (runtime) and `requirements-dev.txt` (dev tools).
+11. ~~Fix UTF-16 encoding of `requirements.txt` — it will break `pip install -r` on most systems.~~ ✅ **Done** — file is already ASCII; no action required.
+12. ~~Add GitHub Actions CI workflow: lint (`black --check`, `isort --check`, `flake8`) + `pytest` on every PR.~~ ✅ **Done** — `.github/workflows/ci.yml`; runs on every push and PR.
+13. ~~Standardise env var name from `OPEN_AI_API_KEY` → `OPENAI_API_KEY` (the SDK's own default).~~ ✅ **Done** — no legacy references found; already using `ANTHROPIC_API_KEY`.
 
 ---
 
@@ -36,9 +36,9 @@
 ---
 
 ## P5 — Code quality
-16. Wrap all SQLite connections in context managers (`with sqlite3.connect(...) as conn:`) to prevent leaks on exceptions.
-17. Move `_ensure_table()` call out of `log_human_review()` hot path — call it once at module import or first use.
-18. Extract model name, stat weeks, and temperature into a single `config.py` or top-level constants file — currently split across `agent.py` and `session_store.py`.
+16. ~~Wrap all SQLite connections in context managers (`with sqlite3.connect(...) as conn:`) to prevent leaks on exceptions.~~ ✅ **Done** — all bare `conn = sqlite3.connect(...)` + `conn.close()` patterns replaced with `with sqlite3.connect(...) as conn:` across `session_store.py`, `human_feedback.py`, `leaderboard.py`, `rag_audit.py`, `db_fetcher.py`, `stats.py`, `holdout.py`.
+17. ~~Move `_ensure_table()` call out of `log_human_review()` hot path — call it once at module import or first use.~~ ✅ **Done** — `_ensure_table()` called once at module-level in `human_feedback.py`; removed from `log_human_review()` and `fetch_recent_overrides()`.
+18. ~~Extract model name, stat weeks, and temperature into a single `config.py` or top-level constants file — currently split across `agent.py` and `session_store.py`.~~ ✅ **Done** — `src/config.py` created with `MODEL`, `SUMMARY_MODEL`, `STAT_WEEKS`, `LLM_RETRIES`, `LLM_TEMPERATURE`, `COST_*` constants; both `agent.py` and `session_store.py` now import from `config`.
 19. Resolve the circular import workaround in `rag.py` (late `from data.change import CompanyChange`) — restructure into a shared `models.py` if needed.
 
 ---
@@ -60,6 +60,6 @@
 
 ## P7 — Nice to have
 29. Add `mypy` type-checking to pre-commit and CI (types are mostly present already — would catch issues with `None`/`Optional` quickly).
-30. Upgrade `.pre-commit-config.yaml` hooks from `v3.2.0` (2021) to current versions.
-31. Add a `--period` CLI flag to `main.py` to allow backfilling a specific YYWW period instead of always using current week.
-32. Add a `--dry-run` flag that runs observe + think but skips DB writes — useful for testing without polluting logs.
+30. ~~Upgrade `.pre-commit-config.yaml` hooks from `v3.2.0` (2021) to current versions.~~ ✅ **Done** — upgraded to `v5.0.0`; added `black`, `isort` (--profile black), and `flake8` hooks.
+31. ~~Add a `--period` CLI flag to `main.py` to allow backfilling a specific YYWW period instead of always using current week.~~ ✅ **Done** — already implemented.
+32. ~~Add a `--dry-run` flag that runs observe + think but skips DB writes — useful for testing without polluting logs.~~ ✅ **Done** — `--dry-run` added to `main.py`; `ModellingAgent(dry_run=True)` skips all `SessionStore` calls, `log_rag_run`, `finalize`, and `check_agreement_alert`.

@@ -273,36 +273,34 @@ def fetch_production_data(
         prod_period = _offset_period(current, -1)  # the period being reviewed
     prev_period = _offset_period(prod_period, -1)  # the comparison baseline
 
-    conn = sqlite3.connect(db_path)
-    cur  = conn.cursor()
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.cursor()
 
-    # Fetch both periods in one round-trip; the result is pivoted in Python.
-    cur.execute(
-        """SELECT company_name, period, toys_sold,
-                  wrmsle, wrmsle_baseline, input_data_share, wpse, wpse_total
-           FROM modelling_results WHERE period IN (?, ?)""",
-        (prod_period, prev_period),
-    )
-
-    # Build a nested dict: {company → {period → (sold, wrmsle, ...)}}
-    # so each field can be looked up by period without a second query.
-    modelling_rows: dict[str, dict[int, tuple]] = {}
-    for company, period, sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total in cur.fetchall():
-        modelling_rows.setdefault(company, {})[period] = (
-            sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total
+        # Fetch both periods in one round-trip; the result is pivoted in Python.
+        cur.execute(
+            """SELECT company_name, period, toys_sold,
+                      wrmsle, wrmsle_baseline, input_data_share, wpse, wpse_total
+               FROM modelling_results WHERE period IN (?, ?)""",
+            (prod_period, prev_period),
         )
 
-    cur.execute(
-        "SELECT company_name, period, toys_sold FROM market_trend WHERE period IN (?, ?)",
-        (prod_period, prev_period),
-    )
+        # Build a nested dict: {company → {period → (sold, wrmsle, ...)}}
+        # so each field can be looked up by period without a second query.
+        modelling_rows: dict[str, dict[int, tuple]] = {}
+        for company, period, sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total in cur.fetchall():
+            modelling_rows.setdefault(company, {})[period] = (
+                sold, wrmsle, wrmsle_baseline, ids, wpse, wpse_total
+            )
 
-    # Same pivot pattern for market data: {country → {period → sold_count}}
-    market_rows: dict[str, dict[int, int]] = {}
-    for country, period, sold in cur.fetchall():
-        market_rows.setdefault(country, {})[period] = sold
+        cur.execute(
+            "SELECT company_name, period, toys_sold FROM market_trend WHERE period IN (?, ?)",
+            (prod_period, prev_period),
+        )
 
-    conn.close()
+        # Same pivot pattern for market data: {country → {period → sold_count}}
+        market_rows: dict[str, dict[int, int]] = {}
+        for country, period, sold in cur.fetchall():
+            market_rows.setdefault(country, {})[period] = sold
 
     def _get(periods: dict, period: int) -> tuple:
         """Return the metrics tuple for a period, or all-zeros if missing."""

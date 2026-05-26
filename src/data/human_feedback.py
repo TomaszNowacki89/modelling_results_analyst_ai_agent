@@ -74,10 +74,13 @@ def _ensure_table(db_path: Path = SESSION_DB) -> None:
     db_path :
         Path to the session SQLite database.
     """
-    conn = sqlite3.connect(db_path)
-    conn.executescript(_DDL)
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(_DDL)
+
+
+# Call once at module load so log_human_review and fetch_recent_overrides
+# never hit the hot path with a schema-creation round-trip.
+_ensure_table()
 
 
 def log_human_review(
@@ -136,28 +139,24 @@ def log_human_review(
     ...     confidence=4,
     ... )
     """
-    _ensure_table(db_path)
     now = datetime.now(timezone.utc).isoformat()
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """INSERT INTO human_reviews
-           (session_id, prod_period, company, reviewed_at, reviewer_id,
-            llm_color, python_color, human_color,
-            agrees_with_llm, agrees_with_python, override, reasoning, confidence)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            session_id, prod_period, company, now, reviewer_id,
-            llm_color, python_color, human_color,
-            # Derive agreement and override flags from the colour strings;
-            # stored as 0/1 integers for SQL SUM() aggregation.
-            int(human_color == llm_color),
-            int(human_color == python_color),
-            int(human_color != llm_color),  # override = analyst changed the LLM verdict
-            reasoning, confidence,
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT INTO human_reviews
+               (session_id, prod_period, company, reviewed_at, reviewer_id,
+                llm_color, python_color, human_color,
+                agrees_with_llm, agrees_with_python, override, reasoning, confidence)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                session_id, prod_period, company, now, reviewer_id,
+                llm_color, python_color, human_color,
+                int(human_color == llm_color),
+                int(human_color == python_color),
+                int(human_color != llm_color),  # override = analyst changed the LLM verdict
+                reasoning, confidence,
+            ),
+        )
+        conn.commit()
 
 
 def fetch_recent_overrides(n: int = 5, db_path: Path = SESSION_DB) -> list[dict]:
@@ -188,17 +187,15 @@ def fetch_recent_overrides(n: int = 5, db_path: Path = SESSION_DB) -> list[dict]
     >>> overrides[0]["human_color"] # e.g. "yellow"
     'yellow'
     """
-    _ensure_table(db_path)
-    conn = sqlite3.connect(db_path)
-    rows = conn.execute(
-        """SELECT prod_period, company, llm_color, human_color, reasoning, confidence
-           FROM human_reviews
-           WHERE override = 1
-           ORDER BY reviewed_at DESC
-           LIMIT ?""",
-        (n,),
-    ).fetchall()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT prod_period, company, llm_color, human_color, reasoning, confidence
+               FROM human_reviews
+               WHERE override = 1
+               ORDER BY reviewed_at DESC
+               LIMIT ?""",
+            (n,),
+        ).fetchall()
     return [
         {
             "prod_period": r[0],
@@ -326,13 +323,12 @@ def prompt_human_review(
         print(f"  ✓ Saved — {company}: human={human_color.upper()}")
 
     review_duration = round(time.monotonic() - review_start)
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "UPDATE sessions SET review_duration_seconds = ? WHERE session_id = ?",
-        (review_duration, session_id),
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE sessions SET review_duration_seconds = ? WHERE session_id = ?",
+            (review_duration, session_id),
+        )
+        conn.commit()
 
     mins, secs = divmod(review_duration, 60)
     print(f"── Review complete — {mins}m {secs:02d}s  (KPI: analyst review time) ────\n")

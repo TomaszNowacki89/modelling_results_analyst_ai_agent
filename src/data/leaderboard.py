@@ -318,15 +318,14 @@ def _audit_rows(audit_db: Path) -> list[dict]:
     """
     if not audit_db.exists():
         return []
-    conn = sqlite3.connect(audit_db)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        """SELECT prod_period, company, llm_color, python_color, agreed,
-                  llm_justification, python_justification,
-                  llm_conditions, python_conditions, logged_at
-           FROM rag_audit ORDER BY logged_at"""
-    ).fetchall()
-    conn.close()
+    with sqlite3.connect(audit_db) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """SELECT prod_period, company, llm_color, python_color, agreed,
+                      llm_justification, python_justification,
+                      llm_conditions, python_conditions, logged_at
+               FROM rag_audit ORDER BY logged_at"""
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -349,20 +348,18 @@ def _human_rows(session_db: Path) -> list[dict]:
     """
     if not session_db.exists():
         return []
-    conn = sqlite3.connect(session_db)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            """SELECT session_id, prod_period, company,
-                      llm_color, python_color, human_color,
-                      agrees_with_llm, agrees_with_python,
-                      override, reasoning, confidence
-               FROM human_reviews ORDER BY reviewed_at"""
-        ).fetchall()
-    except sqlite3.OperationalError:
-        # Table doesn't exist yet — no human reviews recorded.
-        rows = []
-    conn.close()
+    with sqlite3.connect(session_db) as conn:
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """SELECT session_id, prod_period, company,
+                          llm_color, python_color, human_color,
+                          agrees_with_llm, agrees_with_python,
+                          override, reasoning, confidence
+                   FROM human_reviews ORDER BY reviewed_at"""
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
     return [dict(r) for r in rows]
 
 
@@ -381,10 +378,9 @@ def _tag_rows(tags_db: Path) -> list[dict]:
     """
     if not tags_db.exists():
         return []
-    conn = sqlite3.connect(tags_db)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT session_id, tag FROM tags").fetchall()
-    conn.close()
+    with sqlite3.connect(tags_db) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT session_id, tag FROM tags").fetchall()
     return [dict(r) for r in rows]
 
 
