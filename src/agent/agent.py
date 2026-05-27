@@ -183,6 +183,11 @@ class AgentState:
         consumed in ``think()`` to anonymise the prompt.  The LLM reasons
         about aliases throughout; ``act()`` reverses the mapping before any
         DB write.  Empty dict when anonymisation produced no companies.
+    shuffled_companies :
+        Company names in a randomly shuffled order, produced alongside
+        ``anon_mapping`` by ``build_anon_mapping()``.  Passed to the prompt
+        formatters so every section (trend, stats, changes) presents companies
+        in the same randomised sequence, eliminating position-based LLM bias.
     run_cost_usd :
         Cumulative estimated USD cost of all LLM calls in this session.
     """
@@ -194,6 +199,7 @@ class AgentState:
     python_rag: RAGAssessment
     llm_decision: LLMDecision = field(default=None)
     anon_mapping: dict = field(default_factory=dict)
+    shuffled_companies: list = field(default_factory=list)
     run_cost_usd: float = field(default=0.0)
 
 
@@ -352,10 +358,11 @@ class ModellingAgent:
 
         # Build a per-session anonymisation mapping so the LLM reasons about
         # aliases (e.g. "AmberFalcon") rather than real company names.
-        # The shuffled order is used when building the prompt to eliminate
-        # position bias (see anonymise.py for full rationale).
+        # shuffled_companies is a randomly ordered copy of the company list;
+        # all three prompt sections iterate in this order so the LLM never sees
+        # the same company in the same position across sessions.
         company_names = [r.company for r in python_rag.results]
-        anon_mapping, _shuffled = build_anon_mapping(company_names)
+        anon_mapping, shuffled_companies = build_anon_mapping(company_names)
 
         return AgentState(
             data=data,
@@ -364,6 +371,7 @@ class ModellingAgent:
             trend=trend,
             python_rag=python_rag,
             anon_mapping=anon_mapping,
+            shuffled_companies=shuffled_companies,
         )
 
     # ------------------------------------------------------------------
@@ -498,11 +506,15 @@ class ModellingAgent:
         usage = response.usage
         cache_read_tok = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_creation_tok = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        # Non-cached input = total input minus the tokens already in cache.
         regular_in_tok = max(0, usage.input_tokens - cache_read_tok)
         call_cost = (
             regular_in_tok * config.COST_INPUT_PER_MTOK / 1_000_000
             + usage.output_tokens * config.COST_OUTPUT_PER_MTOK / 1_000_000
             + cache_read_tok * config.COST_CACHE_READ_PER_MTOK / 1_000_000
+            # Cache-write tokens are billed at 1.25× the standard input rate;
+            # omitting this understates cost on the first run of each session.
+            + cache_creation_tok * config.COST_CACHE_WRITE_PER_MTOK / 1_000_000
         )
         state.run_cost_usd += call_cost
 
@@ -771,15 +783,17 @@ def _build_few_shot_block(overrides: list[dict]) -> str | None:
         "literal wording.  Give these cases weight when similar situations arise.",
         "",
     ]
-    for o in overrides:
+    for i, o in enumerate(overrides, 1):
         period = o["prod_period"]
-        company = o["company"]
         llm = o["llm_color"].upper()
         human = o["human_color"].upper()
         conf = o["confidence"]
         reason = o["reasoning"].strip()
 
-        lines.append(f"Week {period} — {company}")
+        # Company names are omitted — current-session aliases are random and
+        # can't be linked to past names, so naming the real company here would
+        # only leak identity without adding calibration value.
+        lines.append(f"Week {period} — Case {i}")
         lines.append(
             f"  Agent verdict: {llm}  →  Analyst changed to: {human}  (confidence: {conf}/5)"
         )
@@ -818,17 +832,22 @@ _SYSTEM_PROMPT = textwrap.dedent("""\
 """)
 
 
-def _fmt_stats(stats: StatisticalAssessment) -> str:
+def _fmt_stats(stats: StatisticalAssessment, company_order: list[str]) -> str:
     """Format the statistical assessment block for the LLM prompt.
 
     Each metric line shows the current value, the 26-week mean, and both
     sigma bands.  Formatting is aligned so the LLM can parse structure
     without needing Markdown tables.
 
+    Companies are emitted in ``company_order`` (the session's random shuffle)
+    so the LLM never sees the same company in the same position twice.
+
     Parameters
     ----------
     stats :
         Populated ``StatisticalAssessment`` from ``fetch_statistical_assessment``.
+    company_order :
+        Randomly shuffled list of company names from ``AgentState.shuffled_companies``.
 
     Returns
     -------
@@ -837,12 +856,14 @@ def _fmt_stats(stats: StatisticalAssessment) -> str:
 
     Examples
     --------
-    >>> block = _fmt_stats(stats)
+    >>> block = _fmt_stats(stats, company_order)
     >>> block.startswith("STATISTICAL ASSESSMENT")
     True
     """
+    by_company = {a.company: a for a in stats.assessments}
     lines = [f"STATISTICAL ASSESSMENT (baseline: last {stats.weeks_analysed} weeks):"]
-    for a in stats.assessments:
+    for company in company_order:
+        a = by_company[company]
         lines.append(f"  {a.company}:")
         for name in ("toys_sold", "wrmsle", "input_data_share", "wpse", "wpse_total"):
             m = getattr(a, name)
@@ -855,13 +876,18 @@ def _fmt_stats(stats: StatisticalAssessment) -> str:
     return "\n".join(lines)
 
 
-def _fmt_changes(changes: PeriodChangeAssessment) -> str:
+def _fmt_changes(changes: PeriodChangeAssessment, company_order: list[str]) -> str:
     """Format the period-on-period change block for the LLM prompt.
+
+    Companies are emitted in ``company_order`` (the session's random shuffle)
+    so the position is consistent with ``_fmt_stats`` and ``_fmt_trend``.
 
     Parameters
     ----------
     changes :
         Populated ``PeriodChangeAssessment`` from ``compute_period_change``.
+    company_order :
+        Randomly shuffled list of company names from ``AgentState.shuffled_companies``.
 
     Returns
     -------
@@ -870,12 +896,14 @@ def _fmt_changes(changes: PeriodChangeAssessment) -> str:
 
     Examples
     --------
-    >>> block = _fmt_changes(changes)
+    >>> block = _fmt_changes(changes, company_order)
     >>> "PERIOD-ON-PERIOD CHANGES" in block
     True
     """
+    by_company = {c.company: c for c in changes.assessments}
     lines = ["PERIOD-ON-PERIOD CHANGES:"]
-    for c in changes.assessments:
+    for company in company_order:
+        c = by_company[company]
         lines.append(f"  {c.company}:")
         for name in ("toys_sold", "wrmsle", "input_data_share", "wpse", "wpse_total"):
             m = getattr(c, name)
@@ -886,13 +914,18 @@ def _fmt_changes(changes: PeriodChangeAssessment) -> str:
     return "\n".join(lines)
 
 
-def _fmt_trend(trend: MarketTrendAssessment) -> str:
+def _fmt_trend(trend: MarketTrendAssessment, company_order: list[str]) -> str:
     """Format the market trend block for the LLM prompt.
+
+    Companies are emitted in ``company_order`` (the session's random shuffle)
+    so the position is consistent with ``_fmt_stats`` and ``_fmt_changes``.
 
     Parameters
     ----------
     trend :
         Populated ``MarketTrendAssessment`` from ``compute_market_trend``.
+    company_order :
+        Randomly shuffled list of company names from ``AgentState.shuffled_companies``.
 
     Returns
     -------
@@ -901,12 +934,14 @@ def _fmt_trend(trend: MarketTrendAssessment) -> str:
 
     Examples
     --------
-    >>> block = _fmt_trend(trend)
+    >>> block = _fmt_trend(trend, company_order)
     >>> "MARKET TREND" in block
     True
     """
+    by_company = {r.company: r for r in trend.results}
     lines = [f"MARKET TREND (UK market change: {trend.market_change_pct:+.1f}%):"]
-    for r in trend.results:
+    for company in company_order:
+        r = by_company[company]
         lines.append(
             f"  {r.company}: modelling {r.modelling_change_pct:+.1f}%  "
             f"→ Rule 1 verdict: {r.verdict.value.upper()}"
@@ -928,6 +963,10 @@ def _build_prompt(state: AgentState) -> str:
       2. Statistical assessment  (Rule 2)
       3. Period-on-period changes (Rules 3 / 4)
 
+    All three sections iterate companies in ``state.shuffled_companies`` order
+    so every section presents the same randomised sequence, eliminating
+    position-based LLM bias across sessions.
+
     Parameters
     ----------
     state :
@@ -938,11 +977,12 @@ def _build_prompt(state: AgentState) -> str:
     str
         User-message portion of the prompt, ready to send to the LLM.
     """
+    order = state.shuffled_companies
     return "\n\n".join(
         [
-            _fmt_trend(state.trend),
-            _fmt_stats(state.stats),
-            _fmt_changes(state.changes),
+            _fmt_trend(state.trend, order),
+            _fmt_stats(state.stats, order),
+            _fmt_changes(state.changes, order),
             "Apply the RAG rules (provided in the system prompt) to assign a colour "
             "and conditions assessment for each company, then write the analyst narrative.",
         ]
