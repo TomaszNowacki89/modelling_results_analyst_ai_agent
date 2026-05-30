@@ -9,6 +9,7 @@ __pycache__/
 *.csv
 
 # runtime databases (generated at agent run time)
+data/holdout.db
 data/rag_audit.db
 data/session.db
 data/tags.db
