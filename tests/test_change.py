@@ -154,10 +154,12 @@ class TestChange:
 
 class TestComputePeriodChange:
     def test_one_assessment_per_company(self):
-        data = _make_data(results=[
-            _make_result("Alpha"),
-            _make_result("Beta"),
-        ])
+        data = _make_data(
+            results=[
+                _make_result("Alpha"),
+                _make_result("Beta"),
+            ]
+        )
         pca = compute_period_change(data)
         companies = [c.company for c in pca.assessments]
         assert "Alpha" in companies
@@ -189,12 +191,13 @@ class TestComputePeriodChange:
         data = _make_data(results=[_make_result(prod_sold=150, prev_sold=100)])
         pca = compute_period_change(data)
         assert pca.assessments[0].toys_sold.relative_change == 50.0
-        assert pca.assessments[0].toys_sold.category == ChangeCategory.considerable_positive
+        assert (
+            pca.assessments[0].toys_sold.category
+            == ChangeCategory.considerable_positive
+        )
 
     def test_wrmsle_change_computed_correctly(self):
-        data = _make_data(results=[
-            _make_result(wrmsle_prod=0.20, wrmsle_prev=0.10)
-        ])
+        data = _make_data(results=[_make_result(wrmsle_prod=0.20, wrmsle_prev=0.10)])
         pca = compute_period_change(data)
         assert pca.assessments[0].wrmsle.relative_change == 100.0
         assert pca.assessments[0].wrmsle.category == ChangeCategory.large_positive

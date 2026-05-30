@@ -97,20 +97,24 @@ class TestVerdict:
 
 class TestComputeMarketTrend:
     def test_one_result_per_company(self):
-        data = _make_data(results=[
-            _make_result("Alpha"),
-            _make_result("Beta"),
-        ])
+        data = _make_data(
+            results=[
+                _make_result("Alpha"),
+                _make_result("Beta"),
+            ]
+        )
         mta = compute_market_trend(data)
         companies = [r.company for r in mta.results]
         assert "Alpha" in companies
         assert "Beta" in companies
 
     def test_market_change_pct_identical_for_all_companies(self):
-        data = _make_data(results=[
-            _make_result("Alpha"),
-            _make_result("Beta"),
-        ])
+        data = _make_data(
+            results=[
+                _make_result("Alpha"),
+                _make_result("Beta"),
+            ]
+        )
         mta = compute_market_trend(data)
         pcts = {r.market_change_pct for r in mta.results}
         assert len(pcts) == 1

@@ -1,10 +1,9 @@
 """Tests for src/data/stats.py pure functions."""
 
 from data.stats import (
+    _ABS_STABLE_BAND,
     Direction,
     RangeCategory,
-    _ABS_STABLE_BAND,
-    _REL_STABLE_BAND,
     _assess,
     _classify_direction,
     _classify_range,
@@ -109,7 +108,7 @@ class TestAssess:
 
     def test_direction_stable_for_relative_metric_near_mean(self):
         hist = [0.10, 0.11, 0.12, 0.13, 0.14]  # mean ≈ 0.12
-        a = _assess(0.121, hist, "wrmsle")       # diff ≈ 0.001 / 0.12 ≈ 0.8% < 5%
+        a = _assess(0.121, hist, "wrmsle")  # diff ≈ 0.001 / 0.12 ≈ 0.8% < 5%
         assert a.direction == Direction.stable
 
     def test_sigma_bands_are_symmetric_around_mean(self):
