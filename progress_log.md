@@ -1,6 +1,6 @@
 # Progress Log — Modelling Results Interpreter AI Agent
 
-> Last updated: 2026-05-22
+> Last updated: 2026-05-31
 
 ---
 
@@ -146,69 +146,48 @@
 
 ---
 
-## Planned Work (from Backlog)
+### Phase 8 — Backlog Sweep: Tests, Tooling, Code Quality, Nice-to-Have *(PR #31)*
 
-### P2 — Tests *(not started)*
+**PR #31 — Backlog low-hanging fruits: Tier 1 + Tier 2** *(Backlog #6–13, #16–19, #25, #26, #29, #30)*
+- **P2 Tests (#6–9)**: `tests/test_rag.py` — 31 tests covering all 8 colour-matrix paths, green-override, special_yellow vs red, `compute_rag` integration. `tests/test_offset_period.py` — 15 tests for year-boundary wrapping incl. 53-week years. `tests/test_leaderboard.py` — 19 tests for `_rate`, `_build_colour_distribution`, `_build_agreement`.
+- **P3 Tooling (#10–13)**: `requirements.txt` split into minimal runtime set; `requirements-dev.txt` added (`black`, `isort`, `flake8`, `mypy`, `pytest`); UTF-8 encoding confirmed; `OPEN_AI_API_KEY` → `ANTHROPIC_API_KEY` throughout.
+- **P3 CI (#12)**: `.github/workflows/ci.yml` — black, isort, flake8, mypy, pytest on every push and PR. `.pre-commit-config.yaml` upgraded from v3.2.0 → v5.0.0 with black, isort, flake8 hooks (#29, #30).
+- **P5 Code quality (#16–19)**: All SQLite connections wrapped in `with sqlite3.connect(...) as conn:`. `_ensure_table()` moved out of hot path. Constants extracted to `src/config.py` (`MODEL`, `SUMMARY_MODEL`, `STAT_WEEKS`, `LLM_RETRIES`, `LLM_TEMPERATURE`, `COST_*`). Circular import in `rag.py` resolved — `CompanyChange` moved to top-level import.
+- **P7 Nice-to-have (#25, #26)**: `--period` and `--dry-run` flags confirmed already present.
 
-| # | Item | Notes |
-|---|------|-------|
-| 6 | Unit tests for `rag.py` — all colour paths | Most critical logic: 0/1/2/3/4 conditions not met, green override, special_yellow vs red |
-| 7 | Unit tests for `_offset_period()` in `db_fetcher.py` | Year-boundary wrapping is subtle and currently untested |
-| 8 | End-to-end `compute_rag()` tests with fixture objects | `StatisticalAssessment` / `PeriodChangeAssessment` fixtures needed |
-| 9 | Unit tests for `_build_colour_distribution()` and `_build_agreement()` | `leaderboard.py` builder functions |
-
----
-
-### P3 — Dependencies & Tooling *(not started)*
-
-| # | Item | Notes |
-|---|------|-------|
-| 10 | Rewrite `requirements.txt` as minimal curated set | Split into `requirements.txt` (runtime: openai, pydantic, python-dotenv) and `requirements-dev.txt` (black, isort, flake8, mypy, pytest) |
-| 11 | Fix UTF-16 encoding of `requirements.txt` | Currently breaks `pip install -r` on most systems |
-| 12 | Add GitHub Actions CI workflow | Lint (`black --check`, `isort --check`, `flake8`) + `pytest` on every PR |
-| 13 | Standardise env var name `OPEN_AI_API_KEY` → `OPENAI_API_KEY` | Match the OpenAI SDK's own default to reduce setup friction |
+**PR #32 — Tier 3 backlog items** *(Backlog #20, #25/token, #28, #29)*
+- **#20 — Few-shot human-override feedback**: `fetch_recent_overrides(n=5)` + `_build_few_shot_block()` injects a `cache_control: ephemeral` third system block after the rules block; prompt cache unaffected by override rotation.
+- **#25 — Token usage tracking**: `log_token_usage()` in `SessionStore` persists per-call token counts to `token_usage` table in `traces.db`; `fetch_token_usage_report()` aggregates totals; `--usage` CLI flag prints the full report.
+- **#28 — Company anonymisation**: `src/agent/anonymise.py` — `build_anon_mapping()`, `anonymise()`, `deanonymise()`; mapping built in `observe()` and stored in `AgentState.anon_mapping`; LLM sees anonymised names; audit DBs see real names.
+- **mypy (#29)**: mypy hook confirmed in pre-commit and CI.
 
 ---
 
-### P4 — Security *(partially done — one action still required)*
+### Phase 9 — Pilot Readiness: Evaluation Harness, Shadow Backtest, Extended Tests *(PRs #33, #34)*
 
-| # | Item | Status |
-|---|------|--------|
-| 1 | Rotate the OpenAI API key if a real key was ever committed to git history | **Manual action required by repo owner** — cannot be automated; even after `.env` is removed from tracking, a key committed historically remains in `git log` and must be invalidated in the OpenAI dashboard |
+**PR #33 — Evaluation harness + extended test coverage** *(Backlog #33, #35, #36)*
+- **#33 — Evaluation harness**: `scripts/evaluate.py` reads `data/holdout.db`, re-runs the Python RAG engine per period, prints confusion matrix + per-colour precision/recall/F1 + C1–C4 condition agreement. Handles empty holdout DB gracefully.
+- **#35 — Extended tests**: `tests/test_stats.py` (28 tests), `tests/test_change.py` (27 tests), `tests/test_trend.py` (21 tests). Total: 147 tests. Boundary cases use integer-friendly floats to avoid IEEE 754 representation errors. CI fix: `mypy` added to `requirements-dev.txt` (#36) — was missing, causing every CI run to fail at the mypy step.
 
----
-
-### P5 — Code Quality *(not started)*
-
-| # | Item | Notes |
-|---|------|-------|
-| 16 | Wrap all SQLite connections in context managers (`with sqlite3.connect(...) as conn:`) | Prevents connection leaks on exceptions; affects all six database-touching files |
-| 17 | Move `_ensure_table()` out of `log_human_review()` hot path | Currently called on every insert; should be called once at module import or first use |
-| 18 | Extract constants into a single `config.py` | `_MODEL`, `_STAT_WEEKS`, `temperature`, `_SUMMARY_MODEL`, `_SUMMARY_TOKENS` currently spread across `agent.py` and `session_store.py` |
-| 19 | Resolve circular import in `rag.py` | Late `from data.change import CompanyChange` at bottom of file; restructure into a shared `models.py` if needed |
+**PR #34 — Shadow backtest gate + config cleanup** *(Backlog #34, #37, #38)*
+- **#34 — Shadow backtest gate**: Three new functions in `src/agent/refine_rules.py` — `_score_holdout`, `_shadow_backtest`, `_print_backtest_and_confirm`. Before `rules.md` is written: analyst sees overall Python-vs-analyst accuracy %, per-colour counts, C1–C4 condition agreement, then must confirm `y/n`. Degrades gracefully when `holdout.db` or `simulation.db` absent.
+- **#37 — Config centralisation**: `REFINE_MODEL = "claude-sonnet-4-6"` and `REFINE_WINDOW = 26` moved from `refine_rules.py` to `config.py`. Added `COST_LAST_VERIFIED = "2025-03"` for auditable pricing timestamps. `config.py` is now the single source of truth for all model IDs, pricing rates, and tuning parameters.
+- **#38 — Double-connect fix**: Two back-to-back `sqlite3.connect(AUDIT_DB)` calls in `main.py._run_single` merged into a single connection.
 
 ---
 
-### P6 — Loop Closure / Core MLOps Capability *(partially done)*
+## Open Backlog (as of 2026-05-31)
 
-| # | Item | Status |
-|---|------|--------|
-| 20 | Feed human overrides back as few-shot examples in the system prompt | Not started — most direct path to "learns over time" |
-| 21 | Runtime agreement-rate alerting | ✅ Done — `check_agreement_alert()` in `rag_audit.py` |
-| 22 | Weekly scheduler entry point | ✅ Done — `scripts/run_scheduled.py` + `scripts/cron_example.sh` |
-| 23 | Prompt caching for `rules.md` | ✅ Done — system-prompt second block with `cache_control: ephemeral` |
-| 24 | Rules refinement cycle with HITL sign-off | ✅ Done — `src/agent/refine_rules.py`, `--refine-rules` CLI flag |
-
----
-
-### P7 — Nice to Have *(not started)*
-
-| # | Item | Notes |
-|---|------|-------|
-| 23 | Add `mypy` to pre-commit and CI | Type annotations are mostly present already; would catch `None`/`Optional` bugs early |
-| 24 | Upgrade `.pre-commit-config.yaml` hooks | Currently pinned to v3.2.0 (2021); update to current versions |
-| 25 | Add `--period` CLI flag to `main.py` | Allow backfilling a specific YYWW period instead of always using current week |
-| 26 | Add `--dry-run` CLI flag | Run observe + think but skip all DB writes — useful for testing without polluting logs |
+| # | Item | Area |
+|---|------|------|
+| 39 | Strengthen `rules.md` ↔ `rag.py` drift tests — parse Markdown instead of substring-match | Tests |
+| 40 | Structured logging — replace ~127 `print()` calls with `logging` module + session_id threading | Observability |
+| 41 | Golden-output regression test for model bumps — fixture periods + expected verdicts | Tests |
+| 42 | Schema decoupling — metric names (`wrmsle`, `wpse`, etc.) into YAML/config | Architecture |
+| 43 | KPI report (`--kpi-report` flag) — surface `review_duration_seconds` as a weekly report | MLOps |
+| — | Populate `holdout.db` via `scripts/label_holdout.py` | Human task |
+| — | Rotate Anthropic API key if a real key was ever committed to git history | Security (manual) |
+| ⏸ | Replace SQLite with Postgres | Deferred — correct for single-machine pilot |
 
 ---
 
@@ -218,11 +197,13 @@
 |----------|------|-------------|------|-----------|
 | P0 | Security | 1 | 1 (code) | 1 (manual key rotation) |
 | P1 | Correctness & Reliability | 4 | 4 | 0 |
-| P2 | Tests | 4 | 0 | 4 |
-| P3 | Dependencies & Tooling | 4 | 0 | 4 |
+| P2 | Tests (rag, offset, leaderboard) | 4 | 4 | 0 |
+| P3 | Dependencies & Tooling | 4 | 4 | 0 |
 | P4 | README & Docs | 2 | 2 | 0 |
-| P5 | Code Quality | 4 | 0 | 4 |
-| P6 | Loop Closure (MLOps) | 6 | 5 | 1 (#20 few-shot examples) |
-| P7 | Nice to Have | 4 | 0 | 4 |
+| P5 | Code Quality | 4 | 4 | 0 |
+| P6 | Loop Closure (MLOps) | 6 | 6 | 0 |
+| P7 | Nice to Have | 4 | 4 | 0 |
+| P8 | Evaluation & Observability | 6 | 6 | 0 |
+| P8 | Open backlog | 5 | 0 | 5 |
 | — | Code Documentation | 1 | 1 | 0 |
-| **Total** | | **30** | **13** | **17 (+1 manual)** |
+| **Total** | | **41** | **36** | **5 (+2 manual/deferred)** |

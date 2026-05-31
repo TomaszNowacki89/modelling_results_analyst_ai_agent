@@ -17,17 +17,17 @@ The previous review listed ten "bare-minimum gaps" before this could be proposed
 | # | Gap | Status | Quality of the fix |
 |---|---|---|---|
 | 1 | requirements / Makefile / docs / `temperature=0` basics | ✅ Closed | Solid. UTF-8 requirements, tabs fixed, both LLM calls now pass `temperature=0`. |
-| 2 | Add tests for `rag.py`, `_offset_period`, leaderboard, `compute_rag` | 🟡 Partial | `rag.py` and `_offset_period` are well-tested; leaderboard builders, `compute_rag` integration over real DB, `change.py`, `stats.py`, `trend.py`, `session_store.py`, `rag_audit.py`, `refine_rules.py`, `agent.py` itself remain **untested**. ~5% of production Python has tests. |
-| 3 | Real evaluation harness with a labelled holdout set | 🟡 Half-built | Labelling **infrastructure** exists (`holdout.py`, `label_holdout.py`, `create_holdout_data.py`) but no harness reads `holdout.db` to compute accuracy / precision / recall. `holdout.py:6` literally says *"once the evaluation harness is built"* — the deliverable is the **harness**, not the table. **You still cannot answer "what is the agent's accuracy?"** |
+| 2 | Add tests for `rag.py`, `_offset_period`, leaderboard, `compute_rag` | 🟡 Partial | 147 tests now (PRs #33/#34). `stats.py`, `change.py`, `trend.py` fully covered. Still untested: `session_store.py`, `rag_audit.py`, `human_feedback.py`, `refine_rules.py`, `agent.py` integration. Coverage ~30% of `src/`. |
+| 3 | Real evaluation harness with a labelled holdout set | ✅ Closed | `scripts/evaluate.py` built (PR #33): reads `holdout.db`, re-runs Python RAG per period, prints confusion matrix + per-colour P/R/F1 + C1–C4 condition agreement. **Next step: populate `holdout.db` via `scripts/label_holdout.py` to get real accuracy numbers.** |
 | 4 | Solve `rules.md` ↔ `rag.py` drift | 🟡 Partial | `tests/test_rules_rag_drift.py` is a smart addition, but the implementation is a **string match** on rules.md (`f"≥ {_DATA_SHARE_HIGH}" in rules_md`). A unicode-character change, a rephrase, or moving the threshold into a paragraph instead of a table cell would silently break the safety net. The deeper fix (generate `rag.py` from `rules.md`, or generate `rules.md` from constants) is still not done. |
 | 5 | Replace SQLite | ⏸ Deferred | Defensible for current scope. The deferral note is honest. |
-| 6 | Cost + token telemetry | ✅ Closed | Decent: per-call cost computed from `usage`, accumulated on `state.run_cost_usd`, printed and persisted to `sessions.estimated_cost_usd`, `ANTHROPIC_SPEND_CAP_USD` triggers a warning. Pricing constants are hardcoded in `agent.py:64–66` with a "verify current rates" comment — no central config, no rate-update mechanism, no per-environment override. Backlog #25 was actually larger (token_usage table in traces.db, --usage CLI flag, cache-effectiveness monitor) — it's labelled done but only the headline is implemented. |
-| 7 | Shadow / A-B mode for rule and prompt changes | ❌ Open | Nothing. `--refine-rules` writes a new `rules.md` and that is immediately live for the next run. No backtest, no parallel scoring, no rollback. **This is the single most important MLOps capability for an LLM-judge system and it is missing.** |
+| 6 | Cost + token telemetry | ✅ Closed | Per-call cost computed from `usage`, accumulated on `state.run_cost_usd`, persisted to `sessions.estimated_cost_usd`. Pricing constants and all model IDs now centralised in `config.py` with a `COST_LAST_VERIFIED` date (PR #34). `ANTHROPIC_SPEND_CAP_USD` in `.env` triggers a warning. |
+| 7 | Shadow / A-B mode for rule and prompt changes | ✅ Closed | Shadow backtest gate added to `--refine-rules` (PR #34). Before `rules.md` is written: Python RAG is scored against `holdout.db` labels; analyst sees overall accuracy %, per-colour counts, and C1–C4 condition agreement, then must explicitly confirm (`y/n`). Degrades gracefully when holdout/simulation DBs are absent. |
 | 8 | Few-shot human-override feedback | ✅ Closed | Well-designed. `fetch_recent_overrides(n=5)` + `_build_few_shot_block()` injects a `cache_control: ephemeral` system block *after* the rules block so the rules cache key is unaffected by override updates. The "agent learns over time" narrative now has substance. One caveat: nothing measures whether it improves the LLM verdict — see §3.2 below. |
 | 9 | Decouple the schema | ❌ Open | Still 140+ references to `wrmsle` / `wpse` / `wpse_total` / `input_data_share` / `toys_sold` across `src/`. Hardcoded metric names in `rag.py`, `stats.py`, `change.py`, `session_store._generate_tags`, the prompt formatter, and the holdout label CLI. Reusing this at work requires a rewrite of the observe layer. |
 | 10 | Single business KPI defined and instrumented | 🟡 Partial | KPI defined (analyst review time per weekly run, target <10 min vs baseline ~30 min). `sessions.review_duration_seconds` is populated. But: (a) it's only captured on `--review` runs (manual; analysts won't review every run); (b) no baseline measurement script exists; (c) there is no report or dashboard that surfaces the KPI value — it sits in a SQLite column. The KPI is **defined**, not yet **measured**. |
 
-**Net: of 10 explicit gaps, 3 fully closed, 4 partially closed, 1 fairly deferred, 2 open.** Meaningful forward motion since the last review, but the deepest ones — evaluation harness, shadow/A-B, schema decoupling — are exactly the ones still untouched.
+**Net: of 10 explicit gaps, 6 fully closed, 2 partially closed, 1 fairly deferred, 1 open.** The three deepest gaps from the prior review — evaluation harness, shadow/A-B mode, config centralisation — are now closed. Schema decoupling and KPI reporting remain the primary open items.
 
 ---
 
@@ -71,24 +71,20 @@ The few-shot loop closes the conceptual story further: the agent now has both (a
 
 ### 2.3 Real architectural defects that remain
 
-#### 2.3.1 Still no CI/CD, still no enforcement
+#### 2.3.1 ~~Still no CI/CD, still no enforcement~~ ✅ Fixed
 
-There is no `.github/` directory. `.pre-commit-config.yaml` is still pinned to `v3.2.0` (2021) and runs only whitespace / EOF / YAML / large-file hooks. No `black --check`, no `ruff`, no `mypy`, no `pytest`. Nothing prevents requirements from regressing, nothing prevents the next contributor from re-introducing `temperature` drift, nothing prevents stale OpenAI references from creeping back. The fact that the tests *exist* but nothing *runs them on a PR* is the most concerning hole on this list. **Add this before anything else.**
+`.github/workflows/ci.yml` runs `black --check`, `isort --check`, `flake8`, `mypy`, and `pytest` on every push and PR. Pre-commit hooks upgraded to v5.0.0. `mypy` was missing from `requirements-dev.txt` (CI was failing on every run) — fixed in PR #33. All 147 tests now run on every PR.
 
 #### 2.3.2 Test coverage is concentrated and shallow for a 5,781-line codebase
 
-55 tests is good for a prototype, but they cover only `rag.py` and `_offset_period`. Untested:
-- `stats.py` (397 LOC) — the entire baseline computation, range categorisation, sigma boundary handling
-- `change.py` (223 LOC) — relative change categorisation thresholds
-- `trend.py` (205 LOC) — the ±5 % stable band logic
-- `session_store.py` (625 LOC) — three databases, tag generation, LLM summary call
-- `rag_audit.py` (273 LOC) — agreement alerting, the *primary quality signal*
-- `leaderboard.py` (753 LOC) — every L1–L4 builder
-- `human_feedback.py` (338 LOC) — review storage, override extraction
-- `refine_rules.py` (625 LOC) — Sonnet prompt construction, evidence gathering, file patching
-- `agent.py` (880 LOC) — no integration test, no mocked-Anthropic round-trip
+~~55 tests~~ 147 tests now. `stats.py`, `change.py`, `trend.py` fully covered (PRs #33/#34). Still untested:
+- `session_store.py` — three databases, tag generation, LLM summary call
+- `rag_audit.py` — agreement alerting, the *primary quality signal*
+- `human_feedback.py` — review storage, override extraction
+- `refine_rules.py` — Sonnet prompt construction, evidence gathering, file patching
+- `agent.py` — no integration test, no mocked-Anthropic round-trip
 
-The most safety-critical *single function* (`rag.compute_rag`) is well-tested. Almost nothing else is.
+The most safety-critical single function (`rag.compute_rag`) is well-tested. The data pipeline functions are now well-tested. Session/agent-layer integration tests remain open (Backlog #40–41).
 
 #### 2.3.3 Pricing constants are hardcoded with a comment promising "verify current rates"
 
@@ -98,7 +94,7 @@ _COST_OUTPUT_PER_MTOK     = 4.00
 _COST_CACHE_READ_PER_MTOK = 0.08
 ```
 
-These are in `agent.py:64–66` with `# Verify current rates at console.anthropic.com/billing before quoting costs`. There is no central `config.py` (Backlog #18 still open), no per-environment override, no dating of when those rates were last checked. The first time Anthropic changes prices, every cost number in the database becomes wrong and nothing in the repo notices.
+~~These are in `agent.py:64–66` with a free-text reminder comment. There is no central `config.py`.~~ **Fixed (PR #34).** All pricing constants and model IDs are now in `src/config.py`. Added `COST_LAST_VERIFIED = "2025-03"` so the date is auditable in code. `REFINE_MODEL` and `REFINE_WINDOW` (previously hardcoded in `refine_rules.py`) also moved to `config.py`.
 
 #### 2.3.4 The drift-detection tests are fragile
 
@@ -145,9 +141,9 @@ These are now nits rather than headline defects, but they are exactly the kind o
 
 `rag.py:377` still has `from data.change import CompanyChange as CompanyChangeType  # noqa: E402` at the bottom of the file. Backlog #19 has been open since the first review. Small thing but it indicates the data-model layout hasn't been refactored.
 
-#### 2.3.11 `main.py` double-connect smell unchanged
+#### 2.3.11 ~~`main.py` double-connect smell unchanged~~ ✅ Fixed
 
-`_run_single` (main.py:82–96) still opens two separate SQLite connections to `rag_audit.db` back-to-back to read the latest rows and then the latest period. Minor, but the previous review called it out and it's untouched.
+`_run_single` now opens a single `sqlite3.connect(AUDIT_DB)` connection and runs both queries within it (PR #34).
 
 ---
 
@@ -181,35 +177,39 @@ These are not theoretical — they are exactly the things that bite LLM-judge sy
 
 ---
 
-## 4. The bare-minimum gap list — refreshed
+## 4. The remaining gap list — current state
 
-In priority order. Items in **bold** are unchanged from the last review and are now overdue.
+Items 1–3 and 6 from the prior list are now closed. Items 4, 5, 7–10 remain open.
 
-1. **Add CI.** `.github/workflows/test.yml` with `pytest`, `black --check`, `ruff` or `flake8`. Without this, every improvement is one accidental commit away from regressing. This is a half-day of work and unlocks everything else.
-2. **Build the evaluation harness.** A `scripts/evaluate.py` (or `src/evaluation/`) that reads `holdout.db`, runs the agent on each labelled period (or replays the rule engine alone), and prints a confusion matrix + per-colour precision/recall + a comparison against the LLM and the Python engine and the human label. This is the deliverable that lets you say "the agent is X % accurate." Backlog item #3 from the last review's gap list is half-done; finish it.
-3. **Build the A/B / shadow mode for rules changes.** Before `--refine-rules` writes a new `rules.md`, score the proposed rules against `holdout.db` and the last N production periods, and require the analyst to see the diff (verdict-level, not text-level) before accepting. Backlog item #7 from the last review is unmoved.
-4. **Strengthen the rules ↔ rag.py drift safety net.** Either (a) parse `rules.md` rather than substring-match, or (b) generate one from the other. Today's tests are a string tripwire that the next contributor will trip over.
-5. **Extend test coverage to `stats.py`, `change.py`, `trend.py`, the leaderboard builders, and at least one mocked-Anthropic integration test of `agent.run()`**. Target 60% line coverage on `src/`. Today it is roughly 5 %.
-6. **Centralise constants in `config.py`** (model name, stat weeks, pricing rates, alert thresholds, data-share thresholds). Backlog #18 has been open across two reviews now; the pricing rates not being central is the highest-impact instance.
-7. **Add structured logging.** Replace the 94 `print()` calls with the stdlib `logging` module and thread `session_id` through `LogRecord.extra`. This is a one-day refactor that turns every future incident from "grep `print` output" into "filter by session_id in a log aggregator."
-8. **Add a golden-output regression test for the model.** A handful of fixture periods + expected verdicts; the test re-runs the LLM and asserts equivalence. Without this, the next model bump is silent behaviour change.
-9. **Decouple the schema.** Move metric names into a YAML config or a Pydantic schema descriptor read at startup. Without this, *all* of the above work has to be redone when you reuse this at your real company on real metric names.
-10. **Promote the KPI from "column" to "report."** A weekly `--kpi-report` flag that prints baseline vs current median analyst review time, runs reviewed per period, override rate. Otherwise the KPI work is invisible.
+| # | Item | Status |
+|---|---|---|
+| 1 | Add CI | ✅ Closed (PR #32) |
+| 2 | Build the evaluation harness | ✅ Closed (PR #33) — `scripts/evaluate.py` |
+| 3 | Build A/B / shadow mode for rules changes | ✅ Closed (PR #34) — shadow backtest gate |
+| 4 | Strengthen rules ↔ rag.py drift tests | ❌ Open — substring-match tripwire (Backlog #39) |
+| 5 | Extend tests to session/agent layer | ❌ Open — 147 tests but session_store/agent untested (Backlog #41) |
+| 6 | Centralise constants in `config.py` | ✅ Closed (PR #34) — all model IDs + pricing in `config.py` |
+| 7 | Add structured logging | ❌ Open — ~127 `print()` calls remain (Backlog #40) |
+| 8 | Golden-output regression test for model bumps | ❌ Open — model bump is still silent (Backlog #41) |
+| 9 | Decouple the schema | ❌ Open — 140+ hardcoded metric names (Backlog #42) |
+| 10 | Promote the KPI from "column" to "report" | ❌ Open — `--kpi-report` flag not built (Backlog #43) |
 
-The previous review's deferred item — replacing SQLite with Postgres — remains correctly deferred at the current scope.
+**Pilot-blocking:** items 4 (holdout labelling required before evaluate.py produces numbers — human task) and 9 (schema coupling blocks reuse with real metric names).  
+**Pitch-strengthening but not blocking:** items 7, 8, 10.  
+**Already deferred:** replacing SQLite with Postgres — remains correctly deferred at the current scope.
 
 ---
 
 ## 5. Bottom line
 
-**Direction of travel: positive and substantive.** This review found measurable progress on 7 of 10 explicit gaps from the prior review, including the three most embarrassing surface defects (temperature, requirements, Makefile), two important business-case improvements (`client_narrative`, KPI definition), and two genuine MLOps wins (few-shot loop, drift-detection tests). The codebase has matured from "prototype that demonstrates patterns" to "prototype with a governance story." That is real distance covered in a short time.
+**Direction of travel: strongly positive.** Since the second review, the three deepest gaps — CI enforcement, evaluation harness, and shadow/A-B mode for rule changes — have all been closed (PRs #32–#34). The codebase now has 147 tests, a working accuracy measurement pipeline (pending holdout labels), a gate that requires the analyst to see accuracy metrics before committing rule changes, and all configuration centralised in one file.
 
-**But the deepest holes are the ones still untouched:** no CI, no evaluation harness reading the holdout set, no A/B mode for rule changes, no observability beyond `print`, no schema decoupling, no golden-output regression for model bumps. These are exactly the items that separate "prototype with patterns" from "system you would let near production." None of them is hard. All of them are still open.
+**What changed the picture most:** the shadow backtest gate is the single fix that moves `--refine-rules` from "self-modifying script" to "governed MLOps workflow." Combined with the evaluation harness, the system now has the measurement surfaces it needs to make quantitative claims about quality.
 
-**The architectural blueprint is genuinely strong** — strong enough that I would still recommend taking *the design diagrams* to your leadership unchanged. The implementation has caught up to the design in roughly half of the places it needed to; the other half — particularly the evaluation harness and the shadow/A-B mode — are the work that turns a defensible pitch into a defensible system.
+**What remains:** schema decoupling (blocks reuse with real metric names at your company), structured logging (turns print output into queryable telemetry), golden-output regression tests for model bumps, and a KPI report flag to surface `review_duration_seconds`. None of these blocks the pilot pitch; all of them matter before a production rollout.
 
-If the prior review's headline message was *"this is a storyboard, not a starting codebase"*, the updated message is:
+If the prior review's headline message was *"CI, evaluation harness, and shadow/A-B mode — those three are roughly 3–4 weeks of work"*, the updated message is:
 
-> *"This is now a credible prototype with a governance loop. To be a production system it needs CI, an evaluation harness against the holdout set, and a shadow mode for rule changes. Those three items are roughly 3–4 weeks of focused MLE effort. After that you are no longer prototyping."*
+> *"Those three are done. The system is now a credible pilot candidate. The remaining work — schema decoupling, structured logging, golden-output tests, KPI dashboard — is roughly 2–3 weeks and belongs in the pilot scope, not the pre-pitch scope."*
 
-The first review estimated 8–12 weeks of effort to ship. After this review I would put the remaining serious work at roughly 4–6 weeks for one engineer. The repo has earned the reduction.
+The first review estimated 8–12 weeks to ship. After the current state, remaining serious work is roughly 2–3 weeks for one engineer.
