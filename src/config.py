@@ -8,6 +8,13 @@ MODEL = "claude-haiku-4-5-20251001"
 SUMMARY_MODEL = "claude-haiku-4-5-20251001"
 SUMMARY_TOKENS = 150
 
+# Rules refinement: Sonnet is used here because synthesising evidence across
+# dozens of sessions requires multi-step reasoning that Haiku cannot reliably do.
+REFINE_MODEL = "claude-sonnet-4-6"
+
+# Number of most-recent production periods analysed during rules refinement.
+REFINE_WINDOW = 26
+
 # Number of historical weeks used to build the statistical baseline.
 # 26 weeks = one full half-year, capturing both seasonal peaks.
 STAT_WEEKS = 26
@@ -19,7 +26,8 @@ LLM_RETRIES = 3
 LLM_TEMPERATURE = 0
 
 # Approximate token pricing for MODEL (USD per million tokens).
-# Verify current rates at console.anthropic.com/billing before quoting costs.
+# Last verified: 2025-03 — check console.anthropic.com/billing before quoting costs.
+COST_LAST_VERIFIED = "2025-03"
 COST_INPUT_PER_MTOK = 0.80
 COST_OUTPUT_PER_MTOK = 4.00
 COST_CACHE_READ_PER_MTOK = 0.08  # cache-read tokens are billed at ~10% of input rate

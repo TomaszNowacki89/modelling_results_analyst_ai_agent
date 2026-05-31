@@ -89,6 +89,7 @@ def _run_single(
             {"company": v.company, "color": v.color.value} for v in decision.verdicts
         ]
         python_verdicts = []
+        prod_period = 0
 
         from data.rag_audit import DB_PATH as AUDIT_DB
 
@@ -98,14 +99,10 @@ def _run_single(
                     "SELECT company, python_color FROM rag_audit ORDER BY id DESC LIMIT ?",
                     (len(llm_verdicts),),
                 ).fetchall()
-            python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
-
-        prod_period = 0
-        if AUDIT_DB.exists():
-            with sqlite3.connect(AUDIT_DB) as conn:
                 row = conn.execute(
                     "SELECT prod_period FROM rag_audit ORDER BY id DESC LIMIT 1"
                 ).fetchone()
+            python_verdicts = [{"company": r[0], "color": r[1]} for r in rows]
             prod_period = row[0] if row else 0
 
         prompt_human_review(

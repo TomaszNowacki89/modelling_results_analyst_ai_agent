@@ -65,6 +65,8 @@ from pathlib import Path
 import anthropic
 from dotenv import load_dotenv
 
+import config
+
 load_dotenv()
 
 # Path constants — derived from this file's location so they work regardless
@@ -75,15 +77,12 @@ _REFINE_LOG = _REPO_ROOT / "docs" / "rules_refinement_log.md"
 _AUDIT_DB = _REPO_ROOT / "data" / "rag_audit.db"
 _SESSION_DB = _REPO_ROOT / "data" / "session.db"
 _TAGS_DB = _REPO_ROOT / "data" / "tags.db"
+_HOLDOUT_DB = _REPO_ROOT / "data" / "holdout.db"
+_SIM_DB = _REPO_ROOT / "data" / "simulation.db"
 
-# Model for the synthesis / reasoning step.  Haiku is insufficient here —
-# the model must reason across dozens of rows and produce coherent,
-# specific rule amendments.
-_REFINE_MODEL = "claude-sonnet-4-6"
-
-# Default number of most-recent production periods to include in the
-# analysis window.  Configurable via REFINE_RULES_WINDOW in .env.
-_DEFAULT_WINDOW = 26
+# Model and window are defined in config.py — import them here for clarity.
+_REFINE_MODEL = config.REFINE_MODEL
+_DEFAULT_WINDOW = config.REFINE_WINDOW
 
 
 # ---------------------------------------------------------------------------
@@ -565,6 +564,220 @@ def _append_log_entry(
 
 
 # ---------------------------------------------------------------------------
+# Shadow backtest gate
+# ---------------------------------------------------------------------------
+
+
+def _score_holdout(labels: list[dict], result: dict) -> None:
+    """Run the Python RAG engine against every holdout label and populate result.
+
+    Uses late imports so that this module can be imported without pulling in
+    all data dependencies at module load time.
+
+    Parameters
+    ----------
+    labels :
+        Rows from ``fetch_holdout_labels()`` — one dict per (period, company).
+    result :
+        Dict to populate in-place (``total``, ``agreed``, ``agreement_rate``,
+        ``by_colour``, ``by_condition``).
+    """
+    from agent.rag import compute_rag
+    from data.change import compute_period_change
+    from data.db_fetcher import fetch_production_data
+    from data.stats import fetch_statistical_assessment
+    from data.trend import compute_market_trend
+
+    # Cache {period: {company: RAGResult}} to avoid re-fetching per period.
+    period_cache: dict[int, dict] = {}
+
+    total = 0
+    agreed = 0
+    by_colour: Counter = Counter()
+    by_condition: dict[str, dict[str, int]] = {
+        f"c{i}": {"analyst_met": 0, "python_met": 0, "agreed": 0} for i in range(1, 5)
+    }
+    _analyst_cond_keys = [
+        "condition_1_stat_range_met",
+        "condition_2_market_trend_met",
+        "condition_3_relative_change_met",
+        "condition_4_data_share_met",
+    ]
+
+    for label in labels:
+        period: int = label["period"]
+        company: str = label["company"]
+        analyst_color: str = label["analyst_color"]
+
+        if period not in period_cache:
+            try:
+                prod_data = fetch_production_data(db_path=_SIM_DB, prod_period=period)
+                stats = fetch_statistical_assessment(
+                    weeks=26, db_path=_SIM_DB, prod_period=period
+                )
+                changes = compute_period_change(prod_data)
+                trend = compute_market_trend(prod_data)
+                rag = compute_rag(stats, changes, trend)
+                period_cache[period] = {r.company: r for r in rag.results}
+            except Exception:
+                period_cache[period] = {}
+
+        rag_result = period_cache[period].get(company)
+        if rag_result is None:
+            continue
+
+        python_color: str = rag_result.color.value
+        total += 1
+        if python_color == analyst_color:
+            agreed += 1
+        by_colour[analyst_color] += 1
+
+        # Condition-level agreement.
+        python_conds = [
+            rag_result.stat_range_condition.met,
+            rag_result.market_trend_condition.met,
+            rag_result.relative_change_condition.met,
+            rag_result.data_share_condition.met,
+        ]
+        for i, (ak, py_met) in enumerate(
+            zip(_analyst_cond_keys, python_conds), start=1
+        ):
+            ckey = f"c{i}"
+            analyst_met = bool(label[ak])
+            if analyst_met:
+                by_condition[ckey]["analyst_met"] += 1
+            if py_met:
+                by_condition[ckey]["python_met"] += 1
+            if analyst_met == py_met:
+                by_condition[ckey]["agreed"] += 1
+
+    result["total"] = total
+    result["agreed"] = agreed
+    result["agreement_rate"] = round(agreed / total * 100, 1) if total > 0 else 0.0
+    result["by_colour"] = dict(by_colour)
+    result["by_condition"] = by_condition
+
+
+def _shadow_backtest(audit_periods: list[int]) -> dict:
+    """Score the current Python RAG rules against analyst-labelled holdout data.
+
+    Requires both ``data/holdout.db`` (analyst labels) and
+    ``data/simulation.db`` (historical data to re-run the engine against).
+    If either is absent, or if the holdout set is empty, the function still
+    returns a valid dict — the ``available`` flag will be ``False`` so the
+    caller can display an informative message instead of metrics.
+
+    Parameters
+    ----------
+    audit_periods :
+        The analysis window periods (passed in from ``_gather_evidence`` for
+        context, e.g. printing in the report header).
+
+    Returns
+    -------
+    dict
+        ``holdout`` sub-dict with keys:
+          ``available``      — True if scoring was possible
+          ``total``          — number of (period, company) pairs scored
+          ``agreed``         — number where Python colour == analyst colour
+          ``agreement_rate`` — percentage (0-100, 1 dp)
+          ``by_colour``      — {colour: count} from analyst labels
+          ``by_condition``   — {c1..c4: {analyst_met, python_met, agreed}}
+    """
+    holdout: dict = {
+        "available": False,
+        "total": 0,
+        "agreed": 0,
+        "agreement_rate": 0.0,
+        "by_colour": {},
+        "by_condition": {},
+    }
+
+    if not _HOLDOUT_DB.exists() or not _SIM_DB.exists():
+        return {"holdout": holdout}
+
+    try:
+        from data.holdout import fetch_holdout_labels
+
+        labels = fetch_holdout_labels(db_path=_HOLDOUT_DB)
+    except Exception:
+        return {"holdout": holdout}
+
+    if not labels:
+        return {"holdout": holdout}
+
+    _score_holdout(labels, holdout)
+    holdout["available"] = True
+    return {"holdout": holdout}
+
+
+def _print_backtest_and_confirm(backtest: dict, n_amendments: int) -> bool:
+    """Print the shadow backtest report and ask the analyst to confirm or abort.
+
+    Parameters
+    ----------
+    backtest :
+        Output of ``_shadow_backtest()``.
+    n_amendments :
+        Number of accepted amendments about to be written to rules.md.
+
+    Returns
+    -------
+    bool
+        True  — analyst confirmed, proceed with writing rules.md.
+        False — analyst aborted, leave rules.md unchanged.
+    """
+    h = backtest.get("holdout", {})
+
+    print("\n── Shadow Backtest ──────────────────────────────────────────────")
+
+    if not h.get("available"):
+        if not _HOLDOUT_DB.exists():
+            print("  Holdout database not found — skipping accuracy check.")
+        elif not _SIM_DB.exists():
+            print("  Simulation database not found — skipping accuracy check.")
+        else:
+            print("  Holdout set is empty — no labels to score against.")
+    else:
+        total = h["total"]
+        agreed = h["agreed"]
+        rate = h["agreement_rate"]
+        print(f"  Python RAG vs analyst labels: {agreed}/{total} agreed  ({rate}%)")
+
+        # Per-colour breakdown (sorted by count descending).
+        if h["by_colour"]:
+            print("\n  By analyst colour:")
+            for colour, count in sorted(h["by_colour"].items(), key=lambda x: -x[1]):
+                print(f"    {colour:<16} {count} label(s)")
+
+        # Condition-level agreement.
+        cond_labels = {
+            "c1": "C1 stat_range  ",
+            "c2": "C2 market_trend",
+            "c3": "C3 rel_change  ",
+            "c4": "C4 data_share  ",
+        }
+        if h["by_condition"] and total > 0:
+            print("\n  Condition agreement (Python vs analyst):")
+            for ckey, lbl in cond_labels.items():
+                cd = h["by_condition"].get(ckey, {})
+                cag = cd.get("agreed", 0)
+                pct = round(cag / total * 100, 1) if total > 0 else 0.0
+                print(f"    {lbl}: {cag}/{total}  ({pct}%)")
+
+    print("─────────────────────────────────────────────────────────────────")
+    print(f"\n  {n_amendments} amendment(s) ready to apply to rules.md.")
+
+    while True:
+        answer = input("\n  Apply amendments? (y/n): ").strip().lower()
+        if answer in ("y", "n"):
+            break
+        print("  Please enter 'y' or 'n'.")
+
+    return answer == "y"
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -635,6 +848,14 @@ def run_refine_rules(reviewer_id: str | None = None) -> None:
 
     if not accepted:
         print("\nNo amendments applied. rules.md unchanged.")
+        return
+
+    # Shadow backtest gate: score the current Python rules against holdout
+    # labels so the analyst can see the accuracy baseline before committing.
+    backtest = _shadow_backtest(evidence["periods"])
+    confirmed = _print_backtest_and_confirm(backtest, len(accepted))
+    if not confirmed:
+        print("\nAmendments not applied. rules.md unchanged.")
         return
 
     # Write the updated rules.md.
