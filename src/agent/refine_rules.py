@@ -65,6 +65,8 @@ from pathlib import Path
 import anthropic
 from dotenv import load_dotenv
 
+import config
+
 load_dotenv()
 
 # Path constants — derived from this file's location so they work regardless
@@ -78,14 +80,9 @@ _TAGS_DB = _REPO_ROOT / "data" / "tags.db"
 _HOLDOUT_DB = _REPO_ROOT / "data" / "holdout.db"
 _SIM_DB = _REPO_ROOT / "data" / "simulation.db"
 
-# Model for the synthesis / reasoning step.  Haiku is insufficient here —
-# the model must reason across dozens of rows and produce coherent,
-# specific rule amendments.
-_REFINE_MODEL = "claude-sonnet-4-6"
-
-# Default number of most-recent production periods to include in the
-# analysis window.  Configurable via REFINE_RULES_WINDOW in .env.
-_DEFAULT_WINDOW = 26
+# Model and window are defined in config.py — import them here for clarity.
+_REFINE_MODEL = config.REFINE_MODEL
+_DEFAULT_WINDOW = config.REFINE_WINDOW
 
 
 # ---------------------------------------------------------------------------
