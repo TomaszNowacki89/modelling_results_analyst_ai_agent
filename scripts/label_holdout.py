@@ -91,9 +91,9 @@ def _all_periods() -> list[int]:
 
 def _range_label(rc: RangeCategory) -> str:
     return {
-        RangeCategory.in_range: "in_range",
         RangeCategory.range_1:  "range_1 ",
-        RangeCategory.range_2:  "range_2 ← OUT",
+        RangeCategory.range_2:  "range_2 ",
+        RangeCategory.outside:  "outside ← OUT",
     }.get(rc, str(rc))
 
 
