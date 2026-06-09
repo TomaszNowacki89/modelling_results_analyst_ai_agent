@@ -242,7 +242,7 @@ def check_agreement_alert(
 
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
-            "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?) ORDER BY rowid",
+            "SELECT agreed FROM (SELECT agreed FROM rag_audit ORDER BY id DESC LIMIT ?)",
             (window,),
         ).fetchall()
 
