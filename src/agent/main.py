@@ -208,7 +208,22 @@ def main() -> None:
             "(queries traces.db) and exit. No agent run is performed."
         ),
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=(
+            "Override the agent model (e.g. claude-sonnet-4-6). Useful for "
+            "one-shot holdout backfills where Sonnet's stronger schema "
+            "compliance is worth the extra cost. Defaults to config.MODEL."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.model:
+        import config as _config
+        _config.MODEL = args.model
+        print(f"[main] Model override: {args.model}")
 
     # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
 

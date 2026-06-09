@@ -20,7 +20,7 @@ REFINE_WINDOW = 26
 STAT_WEEKS = 26
 
 # Retries on schema-validation failure before raising.
-LLM_RETRIES = 3
+LLM_RETRIES = 5
 
 # Temperature=0 makes LLM output deterministic for a fixed prompt.
 LLM_TEMPERATURE = 0
