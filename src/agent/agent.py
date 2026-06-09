@@ -151,36 +151,36 @@ class LLMDecision(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _coerce_stringified_fields(cls, data: object) -> object:
-        import json as _json
+    def _coerce_stringified_input(cls, data: object) -> object:
+        import json
 
         if not isinstance(data, dict):
             return data
 
-        # If narrative/client_narrative are missing but verdicts is a JSON
-        # string, the LLM may have packed everything into the verdicts string.
-        # Try to parse it and merge at the top level.
+        # LLM packed everything (verdicts + narratives) into the verdicts key
+        # as a stringified dict. Parse and merge at the top level.
         if isinstance(data.get("verdicts"), str) and (
             "narrative" not in data or "client_narrative" not in data
         ):
             try:
-                parsed = _json.loads(data["verdicts"])
+                parsed = json.loads(data["verdicts"])
                 if isinstance(parsed, dict):
                     merged = {**data, **parsed}
                     merged.pop("verdicts", None)
                     return merged
-            except (ValueError, TypeError):
-                pass
-
-        # verdicts is a JSON string but narrative fields are already present
-        if isinstance(data.get("verdicts"), str):
-            try:
-                data = dict(data)
-                data["verdicts"] = _json.loads(data["verdicts"])
-            except (ValueError, TypeError):
+            except Exception:
                 pass
 
         return data
+
+    @field_validator("verdicts", mode="before")
+    @classmethod
+    def _parse_verdicts_string(cls, v: object) -> object:
+        import json
+
+        if isinstance(v, str):
+            return json.loads(v)
+        return v
 
 
 # ------------------------------------------------------------------
