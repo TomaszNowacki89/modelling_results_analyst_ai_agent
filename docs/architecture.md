@@ -119,7 +119,7 @@ The LLM receives:
 1. A two-block system prompt: role instructions + `rules.md` (with `cache_control: ephemeral`)
 2. All five computed results, formatted as plain text tables
 
-It returns a `LLMDecision` Pydantic model with structured output (via `client.beta.chat.completions.parse()`). `temperature=0` is used for consistency across runs.
+It returns a `LLMDecision` Pydantic model via Anthropic tool use: `tool_choice` is forced to a single `submit_rag_decision` tool whose `input_schema` is the `LLMDecision` JSON schema, and the tool input is validated with Pydantic (retrying on `ValidationError`). `temperature=0` is used to minimise run-to-run variance (not a strict determinism guarantee).
 
 The LLM is the **authoritative decision-maker**. The Python RAG runs as a **silent cross-check** — it is never shown to the LLM and never overrides the LLM verdict. The comparison is logged to `rag_audit.db` and used by the leaderboard to measure agent quality over time.
 
@@ -145,9 +145,9 @@ system = [
 user = [metrics_prompt]                                        # changes every run
 ```
 
-**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. when item #20 few-shot examples are added). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed.
+**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. as few-shot analyst corrections accumulate). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed.
 
-**Immediate benefit even before threshold:** In backfill mode (many runs in one session) and on the 3-attempt retry loop, the second API call reuses the in-flight request cache, reducing latency.
+**Cache TTL vs run cadence:** The ephemeral cache has a ~5-minute TTL. The weekly scheduled run therefore never reads a warm cache across runs — caching pays off only when many calls happen within the TTL window: `--backfill-range` sweeps, holdout backfills, and the schema-validation retry loop. For the single weekly production run, the layout is groundwork rather than an active saving.
 
 ---
 
