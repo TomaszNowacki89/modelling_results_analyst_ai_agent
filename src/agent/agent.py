@@ -146,8 +146,8 @@ class LLMDecision(BaseModel):
     """
 
     verdicts: list[LLMCompanyVerdict]
-    narrative: str
-    client_narrative: str
+    narrative: str = ""
+    client_narrative: str = ""
 
     @model_validator(mode="before")
     @classmethod
