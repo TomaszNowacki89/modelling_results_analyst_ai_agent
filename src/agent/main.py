@@ -222,6 +222,7 @@ def main() -> None:
 
     if args.model:
         import config as _config
+
         _config.MODEL = args.model
         print(f"[main] Model override: {args.model}")
 

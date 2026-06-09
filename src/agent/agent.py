@@ -528,6 +528,7 @@ class ModellingAgent:
                 last_raw_input = raw_input
                 if isinstance(raw_input, str):
                     import json as _json
+
                     raw_input = _json.loads(raw_input)
                 decision = LLMDecision.model_validate(raw_input)
                 break
@@ -539,6 +540,7 @@ class ModellingAgent:
                 )
                 try:
                     import json as _json
+
                     preview = _json.dumps(last_raw_input)[:2000]
                 except Exception:
                     preview = repr(last_raw_input)[:2000]
