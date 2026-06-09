@@ -6,7 +6,7 @@
 >
 > Date: 2026-06-09. All claims below were verified directly against the working tree
 > (tests executed, git history scanned, pricing checked against current Anthropic rates)
-> rather than inherited from `review.md` / `re_review.md`.
+> rather than inherited from the earlier reviews (now archived in `docs/old_reviews/`).
 
 ---
 
@@ -217,12 +217,11 @@ What separates "drawn" from "proven":
 
 ## 5. One meta-point about showing the repo itself
 
-`review.md` and `re_review.md` are committed and contain lines like *"do not point
-colleagues at this repo"* (written before the gaps they describe were closed). Decide
-deliberately: either **keep them and present them as the improvement loop** ("two strict
-reviews, ten gaps, eight closed — here's the audit trail", which is a genuinely strong
-engineering-culture story), or prune/annotate them. Don't let a colleague discover the
-sentence cold.
+The two earlier strict reviews contain lines like *"do not point colleagues at this
+repo"* (written before the gaps they describe were closed). **Resolved:** they have been
+moved to `docs/old_reviews/` as an archived audit trail. If asked about them in the demo,
+present them as the improvement loop ("two strict reviews, ten gaps, eight closed —
+here's the audit trail"), which is a genuinely strong engineering-culture story.
 
 ---
 
@@ -236,7 +235,7 @@ sentence cold.
    hits) and on determinism (`temperature=0` ≠ guaranteed identical output).
 3. Populate `holdout.db` for 20–30 periods (`scripts/label_holdout.py`) and run
    `scripts/evaluate.py` so you can show a real confusion matrix.
-4. Decide the fate of `review.md` / `re_review.md` (keep-as-story vs prune).
+4. ~~Decide the fate of the old review files.~~ ✅ Done — archived in `docs/old_reviews/`.
 5. Run one full end-to-end demo rehearsal from a clean clone (`make init` → run →
    `--review` → `--leaderboard`).
 
