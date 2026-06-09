@@ -39,7 +39,7 @@ from pathlib import Path
 
 import anthropic
 from dotenv import load_dotenv
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 import config
 from agent.anonymise import anonymise, build_anon_mapping, deanonymise
@@ -146,8 +146,41 @@ class LLMDecision(BaseModel):
     """
 
     verdicts: list[LLMCompanyVerdict]
-    narrative: str
-    client_narrative: str
+    narrative: str = ""
+    client_narrative: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_stringified_input(cls, data: object) -> object:
+        import json
+
+        if not isinstance(data, dict):
+            return data
+
+        # LLM packed everything (verdicts + narratives) into the verdicts key
+        # as a stringified dict. Parse and merge at the top level.
+        if isinstance(data.get("verdicts"), str) and (
+            "narrative" not in data or "client_narrative" not in data
+        ):
+            try:
+                parsed = json.loads(data["verdicts"])
+                if isinstance(parsed, dict):
+                    merged = {**data, **parsed}
+                    merged.pop("verdicts", None)
+                    return merged
+            except Exception:
+                pass
+
+        return data
+
+    @field_validator("verdicts", mode="before")
+    @classmethod
+    def _parse_verdicts_string(cls, v: object) -> object:
+        import json
+
+        if isinstance(v, str):
+            return json.loads(v)
+        return v
 
 
 # ------------------------------------------------------------------
@@ -465,6 +498,7 @@ class ModellingAgent:
             )
 
         last_error: Exception | None = None
+        last_raw_input: object = None
         for attempt in range(config.LLM_RETRIES):
             response = self._client.messages.create(  # type: ignore[call-overload]
                 model=config.MODEL,
@@ -474,7 +508,14 @@ class ModellingAgent:
                 tools=[
                     {
                         "name": "submit_rag_decision",
-                        "description": "Submit the structured RAG verdict for all companies.",
+                        "description": (
+                            "Submit the structured RAG verdict for all companies. "
+                            "IMPORTANT: `verdicts` MUST be a JSON array of objects "
+                            "(not a stringified JSON array). `narrative` and "
+                            "`client_narrative` MUST be top-level string fields "
+                            "on the tool input — do not nest them inside `verdicts` "
+                            "and do not return any field as a JSON-encoded string."
+                        ),
                         "input_schema": LLMDecision.model_json_schema(),
                     }
                 ],
@@ -483,15 +524,33 @@ class ModellingAgent:
             )
             try:
                 tool_block = next(b for b in response.content if b.type == "tool_use")
-                decision = LLMDecision.model_validate(tool_block.input)
+                raw_input = tool_block.input
+                last_raw_input = raw_input
+                if isinstance(raw_input, str):
+                    import json as _json
+
+                    raw_input = _json.loads(raw_input)
+                decision = LLMDecision.model_validate(raw_input)
                 break
-            except (StopIteration, ValidationError) as exc:
+            except (StopIteration, ValidationError, ValueError) as exc:
                 last_error = exc
+                print(
+                    f"[think] attempt {attempt + 1}/{config.LLM_RETRIES} "
+                    f"failed schema validation: {type(exc).__name__}: {exc}"
+                )
+                try:
+                    import json as _json
+
+                    preview = _json.dumps(last_raw_input)[:2000]
+                except Exception:
+                    preview = repr(last_raw_input)[:2000]
+                print(f"[think] raw tool input (truncated): {preview}")
                 continue
         else:
             raise RuntimeError(
                 f"LLM failed to return a valid structured response after "
-                f"{config.LLM_RETRIES} attempts"
+                f"{config.LLM_RETRIES} attempts. Last raw input: "
+                f"{repr(last_raw_input)[:1000]}"
             ) from last_error
 
         # Reverse the anonymisation: the LLM responded with aliases in both
