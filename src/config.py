@@ -30,4 +30,5 @@ LLM_TEMPERATURE = 0
 COST_LAST_VERIFIED = "2025-03"
 COST_INPUT_PER_MTOK = 0.80
 COST_OUTPUT_PER_MTOK = 4.00
-COST_CACHE_READ_PER_MTOK = 0.08  # cache-read tokens are billed at ~10% of input rate
+COST_CACHE_READ_PER_MTOK = 0.08  # cache-read tokens billed at ~10% of input rate
+COST_CACHE_WRITE_PER_MTOK = 1.00  # cache-write tokens billed at 1.25× input rate
