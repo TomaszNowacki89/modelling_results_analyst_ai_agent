@@ -39,7 +39,7 @@ from pathlib import Path
 
 import anthropic
 from dotenv import load_dotenv
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 import config
 from agent.anonymise import anonymise, build_anon_mapping, deanonymise
@@ -148,6 +148,39 @@ class LLMDecision(BaseModel):
     verdicts: list[LLMCompanyVerdict]
     narrative: str
     client_narrative: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_stringified_fields(cls, data: object) -> object:
+        import json as _json
+
+        if not isinstance(data, dict):
+            return data
+
+        # If narrative/client_narrative are missing but verdicts is a JSON
+        # string, the LLM may have packed everything into the verdicts string.
+        # Try to parse it and merge at the top level.
+        if isinstance(data.get("verdicts"), str) and (
+            "narrative" not in data or "client_narrative" not in data
+        ):
+            try:
+                parsed = _json.loads(data["verdicts"])
+                if isinstance(parsed, dict):
+                    merged = {**data, **parsed}
+                    merged.pop("verdicts", None)
+                    return merged
+            except (ValueError, TypeError):
+                pass
+
+        # verdicts is a JSON string but narrative fields are already present
+        if isinstance(data.get("verdicts"), str):
+            try:
+                data = dict(data)
+                data["verdicts"] = _json.loads(data["verdicts"])
+            except (ValueError, TypeError):
+                pass
+
+        return data
 
 
 # ------------------------------------------------------------------
