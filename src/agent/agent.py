@@ -516,7 +516,11 @@ class ModellingAgent:
             )
             try:
                 tool_block = next(b for b in response.content if b.type == "tool_use")
-                decision = LLMDecision.model_validate(tool_block.input)
+                raw_input = tool_block.input
+                if isinstance(raw_input, str):
+                    import json as _json
+                    raw_input = _json.loads(raw_input)
+                decision = LLMDecision.model_validate(raw_input)
                 break
             except (StopIteration, ValidationError) as exc:
                 last_error = exc
