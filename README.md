@@ -12,7 +12,7 @@ This project automates that decision:
 
 1. **Fetches** the current and previous week's modelling results from a SQLite database.
 2. **Computes** statistical baselines, period-on-period changes, and market-trend alignment using pure Python.
-3. **Asks a language model** (Claude Haiku 4.5) to read all computed metrics against a markdown rules document (served from the system-prompt cache for efficiency) and assign a colour verdict — GREEN / YELLOW / SPECIAL YELLOW / RED — to each company.
+3. **Asks a language model** (Claude Haiku 4.5) to read all computed metrics against a markdown rules document (held in the system prompt with a cache-ready block layout — effective for high-frequency runs such as backfills; see `docs/architecture.md`) and assign a colour verdict — GREEN / YELLOW / SPECIAL YELLOW / RED — to each company.
 4. **Cross-checks** the LLM verdict against a deterministic Python RAG engine running the same rules.
 5. **Logs** every run across three database tiers: fast tags → LLM-generated summaries → full traces.
 6. **Tracks quality** over time via a four-level MLOps leaderboard and optional human-in-the-loop feedback.
@@ -106,7 +106,7 @@ Retrieval order: tags → summaries → traces. Only fetch traces when you need 
 │       ├── main.py                CLI entry point (--review, --leaderboard, --refine-rules flags)
 │       ├── agent.py               ModellingAgent: observe → think → act loop
 │       ├── rag.py                 Deterministic Python RAG cross-check
-│       ├── rules.md               Acceptance rules document (system-prompt cached)
+│       ├── rules.md               Acceptance rules document (system prompt, cache-ready)
 │       ├── refine_rules.py        Rules governance cycle (Backlog #24)
 │       └── leaderboard_report.py  Terminal renderer for the leaderboard
 ├── .env.example                   Copy to .env and fill in your API key + optional config

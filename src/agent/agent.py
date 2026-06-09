@@ -420,8 +420,9 @@ class ModellingAgent:
         input — it cannot return free text.  A retry loop (up to
         ``config.LLM_RETRIES``) re-attempts on ``ValidationError``.
 
-        ``temperature=0`` makes the output deterministic for a fixed prompt:
-        running the same week twice should produce the same colours.
+        ``temperature=0`` minimises run-to-run variance for a fixed prompt:
+        running the same week twice should normally produce the same colours,
+        though identical output is not strictly guaranteed.
 
         Parameters
         ----------
