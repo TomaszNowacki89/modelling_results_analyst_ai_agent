@@ -4,6 +4,29 @@ Per-file, per-function documentation for everything in `src/` and `scripts/`.
 
 ---
 
+## `src/config.py`
+
+Central configuration — the single source of truth for model IDs, pricing, and tuning
+parameters. Import from here rather than hard-coding values in individual modules.
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `MODEL` | `"claude-haiku-4-5-20251001"` | Primary agent model for the per-run RAG verdict |
+| `SUMMARY_MODEL` | `"claude-haiku-4-5-20251001"` | Model for the cheap end-of-session summary |
+| `SUMMARY_TOKENS` | `150` | Max tokens for the summary call |
+| `REFINE_MODEL` | `"claude-sonnet-4-6"` | Model for the rules-refinement reasoning task |
+| `REFINE_WINDOW` | `26` | Periods analysed during `--refine-rules` |
+| `STAT_WEEKS` | `26` | Weeks of history for the statistical baseline |
+| `LLM_RETRIES` | `5` | Schema-validation retries before raising |
+| `LLM_TEMPERATURE` | `0` | Minimises run-to-run variance (not strict determinism) |
+| `COST_LAST_VERIFIED` | `"2026-06"` | Date the pricing below was last checked |
+| `COST_INPUT_PER_MTOK` | `1.00` | USD per million standard input tokens |
+| `COST_OUTPUT_PER_MTOK` | `5.00` | USD per million output tokens |
+| `COST_CACHE_READ_PER_MTOK` | `0.10` | Cache-read tokens (~10% of input rate) |
+| `COST_CACHE_WRITE_PER_MTOK` | `1.25` | Cache-write tokens (1.25× input rate) |
+
+---
+
 ## `scripts/create_database.py`
 
 Generates `data/simulation.db` from scratch. Safe to re-run — drops and recreates both tables. Uses `random.seed(42)` so output is fully reproducible.
@@ -148,8 +171,8 @@ Year boundary logic:
 #### `_current_yyww() → int`
 Returns the current ISO week as a YYWW integer using `date.today().isocalendar()`.
 
-#### `fetch_production_data(db_path) → ProductionData`
-Main entry point. Determines `prod_period` and `prev_period`, queries both from `modelling_results` and `market_trend`, and assembles `ProductionData`.
+#### `fetch_production_data(db_path=..., prod_period=None) → ProductionData`
+Main entry point. When `prod_period` is `None` it resolves to `current_week − 1`; otherwise the given YYWW period is used (this is what lets `--period` and `--backfill-range` target historical periods). Determines `prev_period`, queries both from `modelling_results` and `market_trend`, and assembles `ProductionData`.
 
 ```python
 data = fetch_production_data()
@@ -234,8 +257,8 @@ Pure function. Uses absolute threshold for `wpse`/`wpse_total`, relative thresho
 #### `_assess(value, historical, metric) → MetricAssessment`
 Computes mean and std_dev from the historical list, classifies range and direction.
 
-#### `fetch_statistical_assessment(weeks, db_path) → StatisticalAssessment`
-Main entry point. Computes `prod_period` from the current date (same logic as `db_fetcher`), then fetches the previous `weeks` periods from `simulation.db` as the historical baseline. Only companies present in both the historical and current data are included in the output.
+#### `fetch_statistical_assessment(weeks, db_path=..., prod_period=None) → StatisticalAssessment`
+Main entry point. Resolves `prod_period` from the current date when `None` (same logic as `db_fetcher`) or uses the supplied YYWW period, then fetches the previous `weeks` periods from `simulation.db` as the historical baseline. Only companies present in both the historical and current data are included in the output.
 
 ```python
 sa = fetch_statistical_assessment(weeks=26)
@@ -491,45 +514,59 @@ Four booleans the LLM fills in as part of its structured response.
 | Field | Type | Description |
 |---|---|---|
 | `verdicts` | list[LLMCompanyVerdict] | One per company |
-| `narrative` | str | Analyst narrative covering all companies |
+| `narrative` | str | Internal analyst narrative covering all companies (defaults to `""`) |
+| `client_narrative` | str | 3–5 sentence jargon-free summary for an external client — must avoid metric names, sigma, condition numbers, and RAG colour labels (defaults to `""`) |
+
+Two Pydantic validators repair known LLM misformats: a `model_validator` that unpacks a
+whole payload returned as a stringified dict, and a `field_validator` that parses
+`verdicts` when the model returns it as a JSON string.
 
 ### Dataclass: `AgentState`
-Bundles all five observe-phase outputs into a single object passed through the loop.
+Bundles all observe-phase outputs plus per-run bookkeeping into a single object passed through the loop.
 
-| Field | Type |
-|---|---|
-| `data` | ProductionData |
-| `stats` | StatisticalAssessment |
-| `changes` | PeriodChangeAssessment |
-| `trend` | MarketTrendAssessment |
-| `python_rag` | RAGAssessment |
-| `llm_decision` | LLMDecision (set after think) |
+| Field | Type | Description |
+|---|---|---|
+| `data` | ProductionData | Raw production data |
+| `stats` | StatisticalAssessment | 26-week baseline |
+| `changes` | PeriodChangeAssessment | Period-on-period changes |
+| `trend` | MarketTrendAssessment | Market-trend verdicts |
+| `python_rag` | RAGAssessment | Deterministic Python cross-check |
+| `llm_decision` | LLMDecision | Set after `think()` (`None` until then) |
+| `anon_mapping` | dict | `{real_name: alias}` built in `observe()`, consumed in `think()` |
+| `shuffled_companies` | list | Randomised company order (kills position bias) |
+| `run_cost_usd` | float | Cumulative estimated USD cost of this run's LLM calls |
 
 ### Constants
-| Constant | Value | Description |
-|---|---|---|
-| `_MODEL` | `"claude-haiku-4-5-20251001"` | LLM used for the RAG decision |
-| `_LLM_RETRIES` | `3` | Retry attempts on ValidationError |
-| `_STAT_WEEKS` | `26` | Weeks of history for statistical baseline |
+
+Model IDs, retry counts, temperature, the statistical-baseline window, and all pricing
+now live in **`src/config.py`** (see its own section below), not as private constants in
+`agent.py`. Key values: `config.MODEL = "claude-haiku-4-5-20251001"`,
+`config.LLM_RETRIES = 5`, `config.LLM_TEMPERATURE = 0`, `config.STAT_WEEKS = 26`.
 
 ### Class: `ModellingAgent`
 
-#### `__init__()`
+#### `__init__(dry_run=False)`
 - Creates `Anthropic` client with `max_retries=3` (SDK handles exponential backoff).
 - Reads `rules.md` from disk once.
 - Creates a `SessionStore` (allocates a session ID).
+- Calls `fetch_recent_overrides(n=5)` and builds a few-shot calibration block once, so
+  every `think()` in the session uses the same override snapshot.
+- `dry_run=True` runs observe + think but skips all DB writes.
 
-#### `observe() → AgentState`
-Calls all five data/computation functions, starts the session in `session.db`, logs the observe step and a trace, returns `AgentState`.
+#### `observe(period=None) → AgentState`
+Calls all five data/computation functions (for `period`, or `current_week − 1` when `None`), starts the session in `session.db` (unless dry-run), logs the observe step and a trace, builds the per-session anonymisation mapping + shuffled company order, and returns `AgentState`.
 
 #### `think(state) → LLMDecision`
-Builds the metrics-only user prompt via `_build_prompt(state)`, constructs a two-block system list (`role_instructions` + `rules.md` with `cache_control: ephemeral`), calls `client.messages.create()` with `tool_choice` forced to `submit_rag_decision`, retries up to `_LLM_RETRIES` times on `ValidationError`, logs the LLM call and step.
+Builds the metrics-only user prompt via `_build_prompt(state)` (companies in shuffled order), **anonymises** it, constructs a two- or three-block system list (`role_instructions` + `rules.md` with `cache_control: ephemeral` + optional few-shot block), calls `client.messages.create()` with `tool_choice` forced to `submit_rag_decision`, retries up to `config.LLM_RETRIES` times on `ValidationError` (with defensive JSON-string coercion), **de-anonymises** the response, computes and accumulates the estimated call cost (warning if over `ANTHROPIC_SPEND_CAP_USD`), then logs the LLM call, step, and token usage.
 
 #### `act(state) → None`
-Prints the formatted report, calls `log_rag_run()` to persist the audit row, logs the act step and trace, calls `self._store.finalize()` to generate the LLM summary and tags, then calls `check_agreement_alert()` to surface any drift warning.
+Prints the formatted report (LLM verdicts, Python cross-check, analyst narrative, client summary, and estimated cost), and unless dry-run: calls `log_rag_run()` to persist the audit rows, logs the act step and trace, calls `self._store.finalize(..., estimated_cost_usd=...)` to generate the LLM summary and tags, then calls `check_agreement_alert()` to surface any drift warning.
 
-#### `run() → LLMDecision`
-Orchestrates the full loop: `observe()` → `think()` → `act()`. Returns `LLMDecision` for optional downstream use (e.g. HITL review).
+#### `run(period=None) → LLMDecision`
+Orchestrates the full loop: `observe(period)` → `think()` → `act()`. Returns `LLMDecision` for optional downstream use (e.g. HITL review).
+
+#### `_build_few_shot_block(overrides) → str | None`
+Module-level helper. Formats recent analyst overrides into a "Recent Analyst Corrections" system block (agent verdict → analyst verdict + reasoning + confidence). Returns `None` when there are no overrides so the caller can skip the block. Company names are omitted (current-session aliases can't be linked to past real names).
 
 ### Prompt Formatting Functions
 
@@ -618,14 +655,17 @@ Manages the three-tier logging databases for a single agent run.
 - `step_log`: one row per step (observe/think/act) with duration and result summary
 - `human_reviews`: human analyst verdicts (see `human_feedback.py`)
 
-**`data/traces.db`** — `trace_steps` + `llm_calls` tables:
+**`data/traces.db`** — `trace_steps` + `llm_calls` + `token_usage` tables:
 - `trace_steps`: full input/output JSON per step
-- `llm_calls`: full prompt, response, and token counts per LLM call
+- `llm_calls`: full (anonymised) prompt, response, token counts, and the `anon_mapping` per LLM call
+- `token_usage`: per-run input / output / cache-read / cache-creation token counts and estimated cost
+
+The `sessions` table also carries `review_duration_seconds` (HITL KPI) and `estimated_cost_usd` columns.
 
 ### Class: `SessionStore`
 
 #### `__init__()`
-Generates a 12-character hex `session_id`. Ensures all three databases and their tables exist (creates them if not).
+Generates a 12-character hex `session_id`. Ensures all three databases and their tables exist (creates them if not). Runs idempotent `ALTER TABLE` migrations to add newer columns (`sessions.review_duration_seconds`, `sessions.estimated_cost_usd`, `llm_calls.anon_mapping`) and the `token_usage` table to databases created by older versions.
 
 #### `start(prod_period) → str`
 Inserts the session row into `sessions` with status `"running"`. Returns `session_id`. Called after `fetch_production_data()` so the `prod_period` is known.
@@ -636,15 +676,21 @@ Appends a row to `step_log`. Computes `duration_ms` from `started_at` to now. Ca
 #### `log_trace(step_name, input_data, output_data, duration_ms) → None`
 Appends a row to `trace_steps` with the full input and output dicts serialised as JSON.
 
-#### `log_llm_call(step_name, model, prompt, response, input_tokens, output_tokens, duration_ms) → None`
-Appends a row to `llm_calls` with the full prompt and response text, plus token counts and duration.
+#### `log_llm_call(step_name, model, prompt, response, input_tokens, output_tokens, duration_ms, anon_mapping=None) → None`
+Appends a row to `llm_calls` with the full (anonymised) prompt and response text, token counts, duration, and the `anon_mapping` (stored as JSON) so the prompt can be reconstructed during debugging.
 
-#### `finalize(state, llm_decision, client) → None`
+#### `log_token_usage(prod_period, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, estimated_cost_usd) → None`
+Persists one row per run to the `token_usage` table. Called by `agent.think()` so cost is recorded even if the run crashes before `finalize()`.
+
+#### `finalize(state, llm_decision, client, estimated_cost_usd=0.0) → None`
 Two actions at end-of-run:
 1. Calls `_generate_summary()` — a cheap `claude-haiku` call that summarises the session in 2–3 sentences (max 150 tokens, temperature=0).
 2. Calls `_generate_tags()` — deterministic, no LLM, produces keyword tags.
 
-Updates `sessions.status` to `"completed"` and writes the summary. Inserts all tags into `tags`.
+Updates `sessions.status` to `"completed"`, writes the summary and `estimated_cost_usd`. Inserts all tags into `tags`.
+
+#### `fetch_token_usage_report() → dict` (module-level)
+Aggregates the `token_usage` table across all sessions: total/average cost, cumulative token counts, and the 10 most recent rows. Returns zeroed totals if the table doesn't exist yet. Backs the `--usage` CLI report.
 
 ### Tag format examples
 
@@ -693,14 +739,19 @@ Creates `human_reviews` table and its indexes if they do not exist.
 #### `log_human_review(session_id, prod_period, company, reviewer_id, llm_color, python_color, human_color, reasoning, confidence, db_path) → None`
 Inserts one human review row. Computes `agrees_with_llm`, `agrees_with_python`, and `override` automatically from the colour values.
 
-#### `prompt_human_review(session_id, prod_period, llm_verdicts, python_verdicts, db_path) → None`
+#### `fetch_recent_overrides(n=5, db_path) → list[dict]`
+Returns the `n` most recent rows where `override = 1` (analyst changed the LLM verdict), newest first. Each dict has `prod_period`, `company`, `llm_color`, `human_color`, `reasoning`, `confidence`. This is the source of the few-shot calibration block built at agent start-up in `agent.py`.
+
+#### `prompt_human_review(session_id, prod_period, llm_verdicts, python_verdicts, db_path, reviewer_id=None) → None`
 Interactive CLI that walks the analyst through each company:
-1. Shows LLM colour and Python cross-check.
-2. Asks agree/disagree.
-3. If disagree: prompts for a colour from the valid set `{green, yellow, special_yellow, red}` (re-prompts on invalid input).
-4. Prompts for optional reasoning.
-5. Prompts for confidence 1–5 (re-prompts on invalid input).
-6. Calls `log_human_review()` and prints confirmation.
+1. Uses `reviewer_id` if supplied (from `REVIEWER_ID` in `.env`), else prompts for it.
+2. Shows LLM colour and Python cross-check per company.
+3. Asks agree/disagree.
+4. If disagree: prompts for a colour from the valid set `{green, yellow, special_yellow, red}` (re-prompts on invalid input).
+5. Prompts for optional reasoning.
+6. Prompts for confidence 1–5 (re-prompts on invalid input).
+7. Calls `log_human_review()` and prints confirmation.
+8. Records total review time to `sessions.review_duration_seconds` (analyst-review-time KPI).
 
 ---
 
@@ -803,6 +854,9 @@ Formats one agreement row: label, percentage, progress bar, and fraction. Return
 #### `print_leaderboard(lb) → None`
 Main render function. Fetches the leaderboard if `lb` is not provided. Prints all four sections — handles the no-data case gracefully. Uses `_SYMBOL` dict to map colour names to emoji+label strings.
 
+#### `print_usage_report() → None`
+Renders the token-usage & cost report (from `fetch_token_usage_report()`): aggregate sessions/cost, average cost per session, cumulative token counts, and a table of the 10 most recent runs. A non-zero "Cache reads" figure indicates Haiku's prompt-cache threshold has been crossed. Backs `main.py --usage`.
+
 ---
 
 ## `src/agent/main.py`
@@ -816,9 +870,12 @@ CLI entry point. Parses arguments, runs the agent, and optionally triggers HITL,
 | _(none)_ | Run the agent for the current production period (or `RUN_PERIOD` from `.env`) |
 | `--period YYWW` | Run the agent for a specific historical period |
 | `--backfill-range START END` | Run the agent for every period in a YYWW range |
-| `--review` | Run the agent, then prompt for human review |
+| `--review` | Run the agent, then prompt for human review (not supported with `--backfill-range`) |
 | `--leaderboard` | Print the leaderboard and exit (no agent run) |
 | `--refine-rules` | Run the rules governance cycle (no agent run) |
+| `--usage` | Print the token-usage & cost report and exit (no agent run) |
+| `--dry-run` | Run observe + think but skip all DB writes (combines with `--period` / `--backfill-range`) |
+| `--model ID` | Override `config.MODEL` for this invocation (e.g. `claude-sonnet-4-6`) |
 
 ### Environment variable defaults
 
@@ -826,15 +883,16 @@ All flags have corresponding `.env` equivalents (`RUN_MODE`, `RUN_PERIOD`, `BACK
 
 ### `main() → None`
 
-Dispatch order (highest priority first):
+Dispatch order (highest priority first). `--model` is applied first if present, then `.env` defaults fill in any flag not passed on the CLI (CLI always wins):
 1. `--leaderboard` → `print_leaderboard()`, return.
-2. `--refine-rules` → `run_refine_rules(reviewer_id)`, return.
-3. `--backfill-range` → iterate `_periods_in_range()`, call `_run_single()` for each.
-4. Default / `--period` / `--review` → `_run_single(period, review, reviewer_id)`.
+2. `--usage` → `print_usage_report()`, return.
+3. `--refine-rules` → `run_refine_rules(reviewer_id)`, return.
+4. `--backfill-range` → iterate `_periods_in_range()`, call `_run_single()` for each.
+5. Default / `--period` / `--review` → `_run_single(period, review, reviewer_id, dry_run)`.
 
-### `_run_single(period, review, reviewer_id) → None`
+### `_run_single(period, review, reviewer_id, dry_run=False) → None`
 
-Runs one full agent cycle. With `--review`: extracts LLM and Python verdicts from the agent output and the most-recent `rag_audit` rows, then calls `prompt_human_review()`.
+Runs one full agent cycle. With `--review` (and not dry-run): extracts LLM and Python verdicts from the agent output and the most-recent `rag_audit` rows, then calls `prompt_human_review()`.
 
 ---
 
@@ -862,15 +920,24 @@ Sends evidence + current `rules.md` to `claude-sonnet-4-6` (via tool_use for str
 #### `_interactive_review(proposals, rules_text, reviewer_id) → tuple[str, list[dict]]`
 Interactive CLI: for each proposal, the analyst types `a` (accept), `e` (edit), or `r` (reject). Applies accepted changes to `rules_text` in-place and returns `(updated_rules_text, accepted_amendments)`.
 
+#### `_score_holdout(labels, result) → None`
+Re-runs the deterministic Python RAG engine against every holdout label and populates `result` in-place with total scored, agreed count, agreement rate, per-colour counts, and per-condition (C1–C4) analyst-vs-Python agreement. Uses late imports to keep module load light.
+
+#### `_shadow_backtest(audit_periods) → dict`
+Scores the **current** rules against the analyst-labelled holdout set (`holdout.db` + `simulation.db`) after proposals are reviewed but before they are applied. Returns a dict with an `available` flag (False when holdout data is missing), agreement rate, and per-colour / per-condition breakdowns — a measured baseline for the analyst.
+
+#### `_print_backtest_and_confirm(backtest, n_amendments) → bool`
+Prints the shadow-backtest summary and asks the analyst to confirm before amendments are applied. Returns whether to proceed.
+
 #### `_append_log_entry(accepted, periods, reviewer_id) → None`
 Appends a structured Markdown entry to `docs/rules_refinement_log.md` recording what changed, why, when, and who approved it. Creates the file with a header if it does not exist.
 
 #### `run_refine_rules(reviewer_id) → None`
-Public entry point called by `main.py`. Orchestrates the full four-step cycle: gather → propose → review → apply. Writes updated `rules.md` and appends to the refinement log.
+Public entry point called by `main.py`. Orchestrates the full cycle: gather evidence → propose (Sonnet) → interactive review → **shadow backtest + confirm** → apply. Writes updated `rules.md` and appends to the refinement log.
 
 | Config variable | Default | Meaning |
 |---|---|---|
-| `REFINE_RULES_WINDOW` | 26 | Periods to analyse |
+| `REFINE_RULES_WINDOW` | 26 | Periods to analyse (`config.REFINE_WINDOW`) |
 
 ---
 
@@ -912,3 +979,88 @@ Annotated bash template showing how to invoke `run_scheduled.py` from cron, syst
 - Exit code capture
 - Optional email/Slack alerting on failure
 - Log file rotation (keeps last 30 log files)
+
+---
+
+## `src/agent/anonymise.py`
+
+Per-session company-name anonymisation, applied at the LLM boundary. Real names are
+replaced with random `AdjectiveAnimal` aliases (e.g. `AmberFalcon`) and company order is
+randomised, before the prompt leaves the process; the mapping is reversed after the
+response is parsed. Eliminates **name bias** (model priors about real brands) and
+**position bias** (early-token over-weighting).
+
+#### `build_anon_mapping(companies) → tuple[dict, list]`
+Returns `({real_name: alias}, shuffled_companies)`. Aliases are drawn without replacement from fixed 26-adjective × 22-animal wordlists (572 unique pairs). Raises `ValueError` if there are more companies than available aliases.
+
+#### `anonymise(text, mapping) → str`
+Replaces every real name with its alias (longest name first to avoid substring shadowing).
+
+#### `deanonymise(text, mapping) → str`
+Reverse of `anonymise` — applied to the LLM's JSON response and narratives before any display or DB write (longest alias first).
+
+---
+
+## `src/data/holdout.py`
+
+Ground-truth label store for the evaluation harness. Backs `data/holdout.db`, whose
+`holdout_set` table stores analyst-labelled RAG verdicts plus the four condition flags
+per (period, company).
+
+| Function | What it does |
+|---|---|
+| `_ensure_db(db_path)` | Creates `holdout_set` (PK `(period, company)`) if absent |
+| `save_holdout_label(period, company, analyst_color, condition_1..4, notes, db_path)` | `INSERT OR REPLACE` one label row |
+| `already_labelled(period, company, db_path) → bool` | Whether a label already exists |
+| `fetch_holdout_labels(db_path) → list[dict]` | All labels, ordered by period then company |
+
+Storing the four condition flags alongside the colour lets the harness audit whether the agent's *condition* assessments match the analyst's, not just the final colour.
+
+---
+
+## `scripts/create_holdout_data.py`
+
+Adds **2023–2024** synthetic rows to `data/simulation.db` — the historical window the
+holdout labels refer to. Uses the same generator shape as `create_database.py` but a
+different random seed (`2024`) so the holdout distribution differs from the 2025–2026
+operational window. The 2024 rows are the ones labelled by `label_holdout.py`.
+
+```bash
+python scripts/create_holdout_data.py
+```
+
+---
+
+## `scripts/label_holdout.py`
+
+Interactive CLI for an analyst to assign ground-truth verdicts to the holdout periods.
+For each (period, company) it displays the computed metrics (range categories, changes,
+market trend) and prompts for the four condition outcomes, a colour (`g` / `y` / `sy` /
+`r`), and optional notes, then calls `save_holdout_label()`. Skips already-labelled
+rows so labelling can be resumed across sessions.
+
+```bash
+python scripts/label_holdout.py
+```
+
+---
+
+## `scripts/evaluate.py`
+
+Evaluation harness — measures the deterministic Python engine's **accuracy** against the
+analyst ground-truth labels (independent of the LLM/Python agreement rate, which only
+measures rule-fidelity).
+
+#### `run_evaluation(verbose=False) → dict`
+For each labelled (period, company): re-runs the Python RAG engine and compares its colour to `analyst_color`. Builds a confusion matrix, per-colour precision/recall/F1 (one-vs-rest), condition-level agreement (C1–C4), and — for any holdout rows also present in `rag_audit.db` — an LLM-vs-analyst comparison. Caches the pipeline per period.
+
+#### `_print_report(results, verbose)` / `main()`
+Renders the report (or emits JSON with `--json`). `--verbose` prints per-row disagreements.
+
+```bash
+python scripts/evaluate.py            # human-readable report
+python scripts/evaluate.py --json     # machine-readable
+python scripts/evaluate.py --verbose  # + per-row disagreements
+```
+
+Prerequisite pipeline: `create_database.py` → `create_holdout_data.py` → `label_holdout.py` → `evaluate.py`.
