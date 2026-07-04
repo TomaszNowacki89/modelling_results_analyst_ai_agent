@@ -21,6 +21,15 @@ That's **7 files**. They cover the problem, the architecture, the mechanics, a c
 real-numbers example, the patterns/pitch, and the actual business rules — enough for a
 full deep-dive plus accurate follow-up answers.
 
+> **Markdown or PDF?** Every file here has a PDF twin in `presentation_summary/pdf/`
+> (NotebookLM tends to prefer PDFs). The 7-file set maps to:
+> `pdf/01_executive_overview.pdf`, `pdf/02_pseudocode_walkthrough.pdf`,
+> `pdf/03_agentic_patterns_and_pitch.pdf`, `pdf/04_worked_example.pdf`,
+> `pdf/grounding_architecture.pdf`, `pdf/grounding_modules.pdf`,
+> `pdf/grounding_rules.pdf`. Upload whichever format you prefer — the content is
+> identical. (To regenerate the PDFs after editing the Markdown, re-run the
+> Markdown → HTML → headless-Chromium conversion.)
+
 ## 🖼 Diagrams (for your slides, not for NotebookLM)
 
 - `presentation_summary/diagrams/01_pipeline.svg`
