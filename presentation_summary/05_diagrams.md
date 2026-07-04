@@ -2,11 +2,12 @@
 
 > Three slide-ready diagrams for the deep-dive. Each block below is **Mermaid** source.
 >
-> **Pre-rendered SVGs are already in `presentation_summary/diagrams/`** — drop them
-> straight into slides:
-> - `diagrams/01_pipeline.svg`
-> - `diagrams/02_rag_decision.svg`
-> - `diagrams/03_governance_loops.svg`
+> **Pre-rendered SVG and PNG are already in `presentation_summary/diagrams/`** — drop
+> them straight into slides (PNG at 3× / 2352px wide for tools that import raster more
+> cleanly; SVG for infinitely scalable vector):
+> - `diagrams/01_pipeline.svg` · `diagrams/01_pipeline.png`
+> - `diagrams/02_rag_decision.svg` · `diagrams/02_rag_decision.png`
+> - `diagrams/03_governance_loops.svg` · `diagrams/03_governance_loops.png`
 >
 > **To re-theme or edit:** paste the matching Mermaid block below into
 > <https://mermaid.live> and export a fresh SVG/PNG, or just screenshot it (GitHub
