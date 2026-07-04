@@ -125,7 +125,7 @@ Colour is derived from **four acceptance conditions**:
   output via forced tool-use); Claude **Sonnet** for the periodic rules-refinement
   reasoning task.
 - **Data models:** Pydantic throughout (validated structured I/O).
-- **Storage:** SQLite — one static simulation database plus four runtime databases
+- **Storage:** SQLite — one static simulation database plus five runtime databases
   (tags, session, traces, rag_audit, holdout).
 - **Ops:** `.env` config, Makefile, pytest suite, pre-commit (black/isort), CI, cron
   template, dry-run mode.
