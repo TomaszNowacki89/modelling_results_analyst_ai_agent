@@ -598,3 +598,106 @@ metrics → THINK (Haiku + rules.md) → LLM verdict ─────┘  │
 
 **One model proposes. Deterministic code audits. Humans oversee. Evaluation measures.
 The rules improve.** That is the agentic pattern this repository demonstrates.
+
+---
+
+## 17. Deep-dive appendix (for the DS / MLE audience)
+
+Exact definitions behind the pseudo-code above, for the deep-dive session.
+
+### 17.1 Statistical baseline math (`stats.py`)
+
+```
+history = last STAT_WEEKS (=26) values of the metric, per company
+mean, std = sample mean and standard deviation of history
+range_1 band = [mean - 1σ, mean + 1σ]
+range_2 band = [mean - 2σ, mean + 2σ]
+range_category = range_1 | range_2 | outside     # by which band contains the value
+    guard: if std == 0 -> range_1 (avoid divide-by-zero / degenerate band)
+
+direction:
+    wpse, wpse_total  -> absolute band ±0.025   (these hover near 0, so % is meaningless)
+    all other metrics -> relative band ±5% of mean
+    -> stable | positive | negative
+```
+
+Rationale to state aloud: 26 weeks = half a year so **both** seasonal peaks are in the
+baseline, preventing normal seasonal elevation from being flagged as anomaly. The
+metric-dependent stability threshold is a deliberate handling of near-zero-mean metrics.
+
+### 17.2 The C1↔C4 coupling (why they're computed together)
+
+C4 (data-share context) modifies *what counts as acceptable* in C1 (stat range). A
+metric sitting in the 1σ–2σ band (`range_2`) is only tolerated if data-share justifies
+its direction (rich data → positive deviation OK; sparse data → negative deviation OK).
+Evaluating them in one pass avoids scanning the metrics twice and keeps the coupling
+explicit. `outside` (beyond 2σ) has **no** exception path.
+
+### 17.3 The green-override, stated precisely
+
+```
+IF C3 fails (some metric moved >50% w/w)
+   AND C1 met AND C2 met AND C4 met (everything else pristine)
+THEN colour = GREEN anyway
+```
+Signalled by embedding the literal string `"Green override applies"` in C3's reason,
+which `assign_color` detects — an intentionally simple in-band signal rather than an
+extra plumbed-through flag. (A DS reviewer may flag this as slightly hacky; it's a
+conscious simplicity trade-off worth acknowledging.)
+
+### 17.4 Evaluation metrics (`scripts/evaluate.py`)
+
+```
+For each labelled (period, company): re-run Python RAG, compare to analyst_color.
+confusion[analyst_colour][engine_colour] += 1
+
+Per colour c (one-vs-rest):
+    TP = confusion[c][c]
+    FP = Σ_{a≠c} confusion[a][c]        # engine said c, analyst didn't
+    FN = Σ_{p≠c} confusion[c][p]        # analyst said c, engine didn't
+    precision = TP / (TP+FP)
+    recall    = TP / (TP+FN)
+    F1        = 2PR / (P+R)             # all guarded against /0
+
+Condition-level agreement: for c1..c4, fraction of rows where
+    analyst_condition == python_condition
+LLM-vs-analyst: same confusion, but only over rows that also exist in rag_audit.db
+```
+
+Honest caveat for the slide: the shipped holdout is **synthetic**, so these numbers
+validate the *harness*, not real-world skill. On a real pilot you re-label real periods.
+
+### 17.5 Per-run cost model (`agent.py` / `config.py`)
+
+```
+regular_input = total_input_tokens - cache_read_tokens
+call_cost =  regular_input        * COST_INPUT_PER_MTOK       / 1e6
+          +  output_tokens        * COST_OUTPUT_PER_MTOK      / 1e6
+          +  cache_read_tokens    * COST_CACHE_READ_PER_MTOK  / 1e6   # ~10% of input
+          +  cache_creation_tokens* COST_CACHE_WRITE_PER_MTOK / 1e6   # 1.25× input
+run_cost_usd accumulates across calls; warns if > ANTHROPIC_SPEND_CAP_USD
+```
+
+Prompt-cache honesty: cache only activates above Haiku's ~4,096-token prefix and within
+its ~5-min TTL. The rules block is ~2,600 tokens, so a single weekly run gets **no**
+cache benefit — it pays off on backfills, holdout runs, and the retry loop. The layout
+is groundwork that activates silently once the prefix (rules + accumulated few-shot)
+grows past threshold.
+
+### 17.6 Structured-output robustness (`agent.py`)
+
+- `tool_choice` forces the `submit_rag_decision` tool → model must emit tool input, not
+  free text.
+- `input_schema = LLMDecision.model_json_schema()` → schema derived from Pydantic, one
+  source of truth.
+- Two `model_validator`/`field_validator` hooks repair known LLM misformats
+  (whole-payload-as-stringified-dict; `verdicts`-as-JSON-string).
+- Retry loop up to `LLM_RETRIES=5`; on total failure it raises with the last raw
+  payload for debugging (never silently fabricates a verdict).
+
+### 17.7 Determinism, stated for the record
+
+`temperature=0` minimises but does not guarantee identical output. The **deterministic**
+guarantees in the system are entirely on the Python side (stats, change, trend, RAG
+engine, tags). This separation is the whole point: put the reproducibility-critical
+logic in code, use the LLM for judgement + narrative, and measure where they diverge.

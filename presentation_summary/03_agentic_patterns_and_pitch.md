@@ -3,6 +3,10 @@
 > **Source file 3 of 3.** Distils the reusable patterns out of the code and gives you
 > the persuasion material: why this approach wins, the objections you'll hear and how
 > to answer them, and a concrete low-risk pilot plan. Pair with files 1 and 2.
+>
+> **Audience:** data scientists and MLEs first, MLOps engineers later. The
+> objection-handling below is written for that audience — it engages the *sharp*
+> technical critiques a peer reviewer raises, not the naive "AI is scary" version.
 
 ---
 
@@ -88,40 +92,117 @@ so each covers the other's weakness.**
 
 ---
 
-## Part C — Objections you will hear, and the answer
+## Part C — Sharp objections from a technical audience, answered honestly
 
-**"LLMs hallucinate / aren't reliable enough for decisions."**
-Here the LLM never acts alone. Every verdict is cross-checked against deterministic
-code, agreement is tracked, drift raises an alert, and humans can override. Reliability
-is a property of the *loop*, not of the model.
+Your audience is data scientists and MLEs. They will not say "AI is scary" — they'll
+find the actual weak points. Address these head-on; conceding the real limitation and
+showing the mitigation is more convincing than overclaiming.
 
-**"We can't explain a black-box decision to auditors/regulators."**
-Every run stores the full prompt, response, both verdicts, condition-by-condition
-reasoning, and a plain-English narrative. The rules live in a human-readable Markdown
-file, and every rule change is logged with rationale and approver.
+**"`temperature=0` is not determinism. You can't call this reproducible."**
+Correct, and the code says so explicitly (`config.LLM_TEMPERATURE` comment, `think()`
+docstring). `temperature=0` only *minimises* run-to-run variance — sampling, tokeniser,
+and server-side factors can still vary wording, and occasionally the colour. That's
+precisely *why* the deterministic Python engine exists as the reproducible anchor, and
+why the LLM/Python agreement rate is monitored. We don't claim the LLM is
+deterministic; we claim the *loop* is auditable and its variance is measured.
 
-**"It'll be too expensive at scale."**
-Per-run cost is tracked and printed; there's a configurable spend cap; the cheap Haiku
-model does per-run work while the expensive Sonnet model is reserved for occasional
-rule review; and the prompt is laid out to be cache-friendly for high-frequency runs.
+**"The Python engine re-implements the same `rules.md` the LLM reads. Agreement is
+circular — of course they mostly agree."**
+This is the sharpest critique and it's partly fair. Agreement rate is **not** a measure
+of correctness — it's a measure of *whether the LLM faithfully applies the written
+rules*. Its value is in the **disagreements**: a divergence means either the rule text
+is ambiguous (the LLM read it differently than the Python author did) or the LLM is
+reasoning beyond the literal text. Both are actionable. **Correctness** is measured
+separately, by the holdout evaluation against analyst ground-truth labels — which is
+*not* circular because the labels are independent of both engines.
 
-**"How do we know it's actually accurate?"**
-There's a ground-truth holdout set and an evaluation harness that reports accuracy,
-a confusion matrix, and precision/recall/F1 per colour — the same rigour you'd apply to
-any ML model.
+**"Then why not just ship the deterministic Python engine and drop the LLM entirely?"**
+Fair question, and for the current narrow rules the Python engine alone would do most of
+the job. The LLM earns its place on three fronts: (1) it produces the analyst and
+plain-English **client narratives** that the deterministic engine can't; (2) it
+generalises to nuance and rule interactions that are painful to encode exhaustively;
+(3) it makes the disagreement signal possible in the first place. If your use case has
+fully crisp rules and no narrative need, the honest answer is "you may not need the
+LLM" — and this architecture still helps, because the Python engine + eval harness +
+logging are the reusable core.
 
-**"Our rules change constantly; this will go stale."**
-The self-improvement cycle exists precisely for that: it surfaces where the rules no
-longer match analyst judgement and proposes edits for human approval.
+**"How do you avoid eval leakage / train-test contamination?"**
+The holdout set (`data/holdout.db`, periods 2023–2024) is disjoint from the operational
+window (2025–2026) and is analyst-labelled independently. Nothing from the holdout feeds
+the prompt or the rules. The few-shot calibration block draws only from *operational*
+human overrides, never from holdout labels. Caveat to state openly: it's a **synthetic**
+dataset here, so the accuracy numbers demonstrate the *harness*, not real-world skill —
+on a real pilot you'd re-label real periods.
 
-**"Data privacy / sending our data to a model vendor."**
-Company identities are anonymised before anything leaves the process. The pattern
-generalises to masking any sensitive field.
+**"What's the schema-failure rate on the structured output, and what happens on
+failure?"**
+Forced tool-use with a Pydantic-derived `input_schema` makes malformed output rare, but
+it does happen — the code carries defensive validators for known failure modes (whole
+payload returned as a stringified dict; `verdicts` returned as a JSON string) and a
+retry loop (`LLM_RETRIES = 5`). If all retries fail it raises rather than silently
+guessing. Worth surfacing this honestly: these validators exist *because* real LLM
+misformats were observed and fixed (see the git history around `field_validator` /
+stringified-JSON handling).
+
+**"Two companies and a toy dataset — does this scale to N series / real volume?"**
+The per-run work is O(companies) with tiny constants; the anonymiser supports 572 unique
+aliases; the cost model and three-tier logging are volume-independent by design. What
+*doesn't* auto-scale is the rules themselves and the human-review capacity — which is
+exactly what the leaderboard and refinement cycle are there to manage.
+
+**"How do you actually detect drift, statistically?"**
+`check_agreement_alert()` uses a **sliding window** (default last 10 rows ≈ 5 periods)
+rather than an all-time rate, because a single bad period barely moves a cumulative
+average and would mask a real trend. It's a simple threshold alert (default 70%), not a
+CUSUM/statistical-process-control chart — a deliberate v1 choice, and an obvious
+extension point to raise with MLOps.
+
+**"Cost at real frequency?"**
+Per-run cost is computed from actual token usage (input/output/cache-read/cache-write
+priced separately in `config.py`), printed every run, capped by
+`ANTHROPIC_SPEND_CAP_USD`, and logged for the `--usage` report. Cheap Haiku does per-run
+classification; expensive Sonnet is reserved for the occasional rules-refinement pass.
+The prompt is laid out cache-ready (stable rules block separated from per-run metrics),
+though note the honest caveat in the code: the cache only activates above Haiku's
+~4,096-token prefix threshold and within its ~5-min TTL, so it pays off on backfills and
+retry loops, not on a single weekly run.
+
+**"Explainability / audit for a regulated setting?"**
+Every run stores full prompt, full response, both verdicts, condition-by-condition
+booleans with reasons, and a plain-English narrative across three tiers. Rules are
+human-readable Markdown; every rule change is logged with before/after, rationale, date
+range, and approver in a git-tracked file.
 
 **"This is a demo; it won't survive production."**
-It already ships with a scheduled flagless entry point, `.env`-driven config, a cron
-template with log rotation and failure alerting, a dry-run mode, a test suite, CI, and
-an MLOps leaderboard for monitoring.
+It already ships with a flagless scheduled entry point, `.env`-driven config, a cron
+template with log rotation and failure alerting, a dry-run mode, a pytest suite,
+pre-commit + CI, and a four-level MLOps leaderboard for monitoring.
+
+---
+
+## Part C2 — Extra angles for the MLOps audience (the later session)
+
+When you show this to MLOps engineers, lead with the operational surface rather than the
+modelling logic:
+
+- **Monitoring:** the four-level leaderboard is your dashboard spec — colour
+  distribution, LLM/Python agreement, per-condition failure rates, human-validation
+  coverage. Easy to wire into Grafana/whatever you use.
+- **Drift signal:** agreement-rate sliding-window alert is the hook for real alerting
+  (PagerDuty/Slack). Discuss upgrading the threshold alert to SPC/CUSUM.
+- **Cost governance:** per-run cost tracking + spend cap + `--usage` report → a natural
+  FinOps integration point.
+- **Reproducibility & lineage:** three-tier logging (tags → summaries → traces) gives
+  full run lineage; the anonymisation mapping is stored so a trace can be reconstructed.
+- **Config as data:** everything drivable from `.env`; `config.py` is the single source
+  of truth for model IDs, pricing, thresholds — no magic constants scattered around.
+- **Deployment:** stateless per-run process, SQLite for the demo (swap for Postgres/
+  warehouse in prod), cron/`run_scheduled.py` entry point, dry-run for safe CI smoke
+  tests.
+- **The obvious gaps to name yourself (credibility):** SQLite → concurrent-write limits
+  at scale; no retry/back-off queue for the scheduler beyond the SDK's HTTP retries; no
+  automated re-labelling pipeline for the holdout; threshold alert is not yet SPC. Naming
+  these before they do builds trust.
 
 ---
 

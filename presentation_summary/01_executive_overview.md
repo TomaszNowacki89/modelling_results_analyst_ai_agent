@@ -4,6 +4,12 @@
 > agentic AI approach is worth adopting*. File 2 gives the pseudo-code walkthrough of
 > the whole codebase. File 3 gives the reusable design patterns and the pitch talking
 > points. Feed all three to NotebookLM together.
+>
+> **Audience & format:** written for a **deep-dive** to **data scientists and MLEs**
+> (with **MLOps engineers** as a later audience). It assumes the reader is comfortable
+> with statistics, evaluation metrics, and production ML concerns, and deliberately
+> engages the *sharp* technical objections (determinism, eval leakage, circular
+> agreement metrics, schema-failure rates) rather than hand-waving them.
 
 ---
 
@@ -70,10 +76,11 @@ actionable.
 ## Why this is the persuasive case for agentic AI
 
 This repo is deliberately built as a **reference pattern** for how to put an LLM into a
-real production decision loop *responsibly*. The features below are the ones to
-highlight to a sceptical team:
+real production decision loop *responsibly*. The features below map directly to the
+questions a technical reviewer (DS / MLE / MLOps) will probe — file 3, Part C answers
+the sharper follow-ups (temperature≠determinism, agreement circularity, eval leakage):
 
-| Concern a team will raise | How this project answers it |
+| Concern a reviewer will raise | How this project answers it |
 |---|---|
 | "LLMs are non-deterministic / can't be trusted" | Every LLM verdict is cross-checked against a deterministic Python engine; agreement rate is tracked over time and alerts on drift. |
 | "How do we know it's any good?" | An **evaluation harness** scores the engine against analyst-labelled ground-truth holdout data (accuracy, confusion matrix, precision/recall/F1 per colour). |
