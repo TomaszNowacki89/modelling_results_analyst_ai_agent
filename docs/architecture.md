@@ -12,7 +12,12 @@ The system is an **observe → think → act** agent loop. Each run corresponds 
 2. **Thinks** — sends all metrics plus a markdown rules document to a language model, which returns a structured verdict (colour + conditions + narrative) for each company.
 3. **Acts** — displays the report, logs the LLM verdict alongside a deterministic Python cross-check, and finalises the session in three logging databases.
 
-The loop is intentionally simple — one run per invocation, no retry, no multi-turn conversation. The LLM is called exactly once per run.
+The loop is intentionally simple — one production review per invocation, no multi-turn
+conversation. The main RAG-classification call is a single LLM request (retried only if
+it fails schema validation). Note that a run makes **at least two** LLM calls in total:
+the classification call in `think()` and a cheap one-paragraph summary call in
+`SessionStore.finalize()` during `act()`. The periodic `--refine-rules` cycle adds a
+separate Sonnet call, and `--dry-run` skips DB writes but still makes the LLM calls.
 
 ---
 
@@ -61,7 +66,7 @@ All five outputs are bundled into `AgentState`, a plain Python dataclass, and pa
 
 ### Why 26 weeks for the statistical baseline?
 
-26 weeks is half a year — long enough to capture both seasonal peaks (Children's Day and Christmas) in the baseline, which prevents the model from flagging normal seasonal elevation as an anomaly. The value is configurable via `_STAT_WEEKS = 26` in `agent.py`.
+26 weeks is half a year — long enough to capture both seasonal peaks (Children's Day and Christmas) in the baseline, which prevents the model from flagging normal seasonal elevation as an anomaly. The value is configurable via `STAT_WEEKS = 26` in `src/config.py` (the single source of truth for model IDs, pricing, and tuning parameters).
 
 ---
 
@@ -116,10 +121,37 @@ C3 (relative change) ◄── exception: green override when C1+C2+C4 very well
 ### LLM decision (agent.py)
 
 The LLM receives:
-1. A two-block system prompt: role instructions + `rules.md` (with `cache_control: ephemeral`)
-2. All five computed results, formatted as plain text tables
+1. A **two- or three-block** system prompt: role instructions + `rules.md` (with
+   `cache_control: ephemeral`) + an optional few-shot corrections block (see below).
+2. The four computed metric sections (market trend, statistics, period change),
+   formatted as plain text with companies in a randomised order.
 
-It returns a `LLMDecision` Pydantic model via Anthropic tool use: `tool_choice` is forced to a single `submit_rag_decision` tool whose `input_schema` is the `LLMDecision` JSON schema, and the tool input is validated with Pydantic (retrying on `ValidationError`). `temperature=0` is used to minimise run-to-run variance (not a strict determinism guarantee).
+Company names in the prompt are **anonymised** to random aliases first (see the
+Anonymisation section below).
+
+It returns a `LLMDecision` Pydantic model via Anthropic tool use: `tool_choice` is
+forced to a single `submit_rag_decision` tool whose `input_schema` is the `LLMDecision`
+JSON schema, and the tool input is validated with Pydantic (retrying up to
+`config.LLM_RETRIES` = 5 times on `ValidationError`, with defensive coercion of known
+LLM misformats such as a stringified `verdicts` array). `temperature=0` is used to
+minimise run-to-run variance (not a strict determinism guarantee).
+
+`LLMDecision` carries, per company, the four condition booleans, the colour, and a
+justification — plus two free-text fields: `narrative` (internal analyst audience) and
+`client_narrative` (a 3–5 sentence jargon-free summary for an external client, forbidden
+from mentioning metric names, sigma, condition numbers, or colour labels). After
+validation the whole decision is de-anonymised back to real company names before any
+display or DB write.
+
+### Few-shot calibration from analyst overrides
+
+At agent start-up, `fetch_recent_overrides(n=5)` reads the most recent cases where a
+human analyst changed the LLM's verdict. If any exist, they are formatted into a
+"Recent Analyst Corrections" block and appended as a third system block (also
+`cache_control: ephemeral`, placed **after** the rules block so the rules cache key is
+unaffected). This gives the model concrete calibration examples for the judgement calls
+the written rules don't fully capture — closing the loop from human review back into
+agent behaviour.
 
 The LLM is the **authoritative decision-maker**. The Python RAG runs as a **silent cross-check** — it is never shown to the LLM and never overrides the LLM verdict. The comparison is logged to `rag_audit.db` and used by the leaderboard to measure agent quality over time.
 
@@ -139,13 +171,19 @@ The Python rules are a faithful re-implementation of the markdown rules document
 
 ```
 system = [
-    {"type": "text", "text": role_instructions},              # block 1
-    {"type": "text", "text": rules_md, "cache_control": ...}, # block 2 — cacheable
+    {"type": "text", "text": role_instructions},               # block 1
+    {"type": "text", "text": rules_md, "cache_control": ...},   # block 2 — cacheable
+    {"type": "text", "text": few_shot_corrections,              # block 3 — optional,
+     "cache_control": ...},                                     #           cacheable
 ]
-user = [metrics_prompt]                                        # changes every run
+user = [metrics_prompt]                                         # changes every run
 ```
 
-**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. as few-shot analyst corrections accumulate). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed.
+The few-shot block (block 3) is present only when recent analyst overrides exist. It is
+placed **after** the rules block so that adding or updating overrides does not change the
+rules block's cache key.
+
+**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. as few-shot analyst corrections accumulate and push the combined prefix past the threshold). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed. The observable signal that the threshold has been crossed is a non-zero `cache_read_tokens` in the `--usage` report.
 
 **Cache TTL vs run cadence:** The ephemeral cache has a ~5-minute TTL. The weekly scheduled run therefore never reads a warm cache across runs — caching pays off only when many calls happen within the TTL window: `--backfill-range` sweeps, holdout backfills, and the schema-validation retry loop. For the single weekly production run, the layout is groundwork rather than an active saving.
 
@@ -176,9 +214,22 @@ tags.db        ──┘                             ──▶ list[proposals]
                                               ▼                  ▼
                                          accept/edit         reject
                                               │
+                                       _shadow_backtest()  ── score current rules
+                                              │                 vs holdout labels
+                                              ▼                 (accuracy + per-condition)
+                                   _print_backtest_and_confirm()  ── analyst confirms
+                                              │                       before anything is written
                                     rules.md updated
                                     docs/rules_refinement_log.md appended
 ```
+
+**Shadow-backtest gate.** After the analyst has accepted/edited/rejected proposals but
+**before anything is written to disk**, `_shadow_backtest()` re-runs the current
+deterministic Python rules against the analyst-labelled holdout set (`data/holdout.db` +
+`data/simulation.db`) and reports overall agreement and per-colour / per-condition
+breakdowns. `_print_backtest_and_confirm()` shows this measured baseline and asks the
+analyst to confirm before the accepted amendments are applied. If the holdout data is
+unavailable the cycle still runs — the report just notes that no backtest was possible.
 
 **Why Sonnet for this step?** The synthesis task — cross-referencing disagreement patterns, human override reasoning, and the current rules text to identify specific ambiguities — requires multi-step reasoning that Haiku is not optimised for. Sonnet is used only for this periodic review, not for the per-run classification.
 
@@ -214,10 +265,20 @@ session.db  ──────────────────────�
 
 traces.db  ───────────────────────────────  Tier 3 (most expensive)
   trace_steps table: full input_data and output_data JSON per step
-  llm_calls table:   full prompt, full response, token counts, duration
+  llm_calls table:   full (anonymised) prompt, full response, token counts,
+                     duration, and the anon_mapping used for that call
+  token_usage table: per-run input / output / cache-read / cache-creation token
+                     counts and estimated cost (queried by the --usage report)
 
-  Use to: debug a specific run, replay the exact LLM input, audit decisions
+  Use to: debug a specific run, replay the exact LLM input, audit decisions, track cost
 ```
+
+The `llm_calls.prompt` column stores the **anonymised** prompt; the `anon_mapping`
+column stores the `{real_name: alias}` dict for that call so the real prompt can be
+reconstructed during debugging without a re-run. New columns (`token_usage` table,
+`anon_mapping`, and the `sessions.review_duration_seconds` / `estimated_cost_usd`
+columns) are added to pre-existing databases via idempotent `ALTER TABLE` migrations in
+`SessionStore.__init__`.
 
 Tags are generated **deterministically** (no LLM call) in `session_store._generate_tags()`. The summary is a cheap `claude-haiku` call (150 tokens, temperature=0) summarising the session in 2–3 sentences.
 
@@ -304,9 +365,82 @@ A **session** in the leaderboard is defined as a distinct `prod_period` value in
 
 ---
 
+## Anonymisation & Bias Control
+
+`agent/anonymise.py` sits at the LLM boundary. In `observe()`, `build_anon_mapping()`
+produces two things: a bijective `{real_name: alias}` map (aliases are random
+`AdjectiveAnimal` pairs, e.g. `AmberFalcon`, drawn without replacement — 26 × 22 = 572
+unique combinations) and a randomly **shuffled** company order.
+
+- `anonymise(prompt, mapping)` replaces real names with aliases (longest name first,
+  to avoid substring shadowing) before the prompt leaves the process.
+- All prompt sections iterate in the shuffled order, so the same company never appears
+  in the same position across runs.
+- `deanonymise()` reverses the mapping on the LLM's JSON response (via a single
+  round-trip) before any display or database write, so `rag_audit.db`, `tags.db`,
+  `human_reviews`, and the leaderboard always record real names.
+
+This eliminates two biases: **name bias** (model priors about real brands) and
+**position bias** (early-token over-weighting).
+
+---
+
+## Cost Tracking
+
+Every `think()` call computes an estimated USD cost from the response's token usage,
+priced per component from `src/config.py`:
+
+```
+regular_input = input_tokens - cache_read_tokens
+call_cost =  regular_input          * COST_INPUT_PER_MTOK       / 1e6
+          +  output_tokens          * COST_OUTPUT_PER_MTOK      / 1e6
+          +  cache_read_tokens      * COST_CACHE_READ_PER_MTOK  / 1e6   # ~10% of input
+          +  cache_creation_tokens  * COST_CACHE_WRITE_PER_MTOK / 1e6   # 1.25× input
+```
+
+The cumulative `run_cost_usd` is printed in the terminal report and persisted per run to
+the `token_usage` table. If `ANTHROPIC_SPEND_CAP_USD` is set and a run exceeds it, a
+warning is printed. `main.py --usage` (via `fetch_token_usage_report()` and
+`print_usage_report()`) aggregates the table into total/average cost, cumulative token
+counts, and the 10 most recent runs — with no agent run required.
+
+Pricing constants in `config.py` carry a `COST_LAST_VERIFIED` date; verify against the
+current Anthropic pricing page before quoting figures.
+
+---
+
+## Evaluation Harness
+
+Separate from the runtime leaderboard, `scripts/evaluate.py` measures **correctness**
+against an independent ground truth, which the LLM/Python agreement rate cannot (both
+engines apply the same rules, so agreement measures rule-fidelity, not correctness).
+
+```
+data/holdout.db (holdout.py)
+  holdout_set: period, company, analyst_color, condition_1..4_met, notes, labelled_at
+  Populated by an analyst via scripts/label_holdout.py over the 2023–2024 holdout
+  periods generated by scripts/create_holdout_data.py.
+
+scripts/evaluate.py
+  For each labelled (period, company): re-run the deterministic Python RAG engine and
+  compare its colour to analyst_color. Produces:
+    • overall accuracy
+    • confusion matrix (analyst label × engine colour)
+    • per-colour precision / recall / F1 (one-vs-rest)
+    • condition-level agreement (C1–C4)
+    • LLM-vs-analyst accuracy for any holdout rows that also exist in rag_audit.db
+  Flags: --json (machine-readable), --verbose (per-row disagreements).
+```
+
+The same scoring logic backs the `--refine-rules` shadow-backtest gate. Note the shipped
+holdout is **synthetic**, so the numbers validate the harness rather than real-world
+skill; on a real deployment the holdout would be re-labelled from real periods.
+
+---
+
 ## Simulation Database
 
-`data/simulation.db` is **not a real data source** — it is a synthetic dataset generated by `scripts/create_database.py` with `random.seed(42)` for reproducibility.
+`data/simulation.db` is **not a real data source** — it is a synthetic dataset generated by `scripts/create_database.py` with `random.seed(42)` for reproducibility. The 2023–2024 holdout rows are added separately by `scripts/create_holdout_data.py` (seeded with `2024` so the holdout distribution differs from the operational window).
 
 ### Seasonal pattern
 
