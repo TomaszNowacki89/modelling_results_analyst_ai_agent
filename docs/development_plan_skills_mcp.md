@@ -6,6 +6,19 @@ investigations before committing to a verdict, and can reach external tools/data
 
 **Status:** proposal for review. No implementation code has been written.
 
+### Confirmed decisions (2026-08-01, review with T.N.)
+
+| # | Decision | Outcome |
+|---|---|---|
+| D1 | Skills may call the LLM themselves? | **No** — skills are deterministic-only Python (fetch/compute/format). The LLM is always the caller. |
+| D2 | Model split | **Sonnet for `think()`**, Haiku stays for the session summary. Rationale: the multi-turn investigation loop needs stronger reasoning, and Haiku has proven shaky at returning stable structured output. Implemented in Phase 2 (see §1.5 and §4.2 cost note). |
+| D3 | Starter skills | Confirmed as proposed: `metric_history`, `period_comparison`, `condition_drilldown`. |
+| D4 | Cost / variance bounds | Defaults accepted: `SKILL_MAX_TURNS = 5`, skills disabled for backfills, `ANTHROPIC_SPEND_CAP_USD` enforced mid-loop. |
+| D5 | Skills in scheduled weekly run | **Off by default**; enabled by explicit flag until segmented leaderboard data shows skills-assisted verdicts hold up. |
+| D6 | Vault / encrypted mapping store | **OPEN — blocked on owner.** T.N. is checking whether a Vault / encrypted-mapping layer exists in another branch or deployment. ⚠️ **Guard: until an answer arrives, no work item may modify the anonymisation mapping storage (`llm_calls.anon_mapping`), secret handling, or add any encryption/Vault code.** MCP credential handling in Phase 3 uses the existing `.env` pattern only. |
+| D7 | External delivery target | Verdict/summary delivery via **Telegram or WhatsApp** (replaces the Slack placeholder). See §2.2 — recommendation: Telegram first. |
+| D8 | Agent as MCP server (Phase 5) | Kept in the plan as an optional final phase. |
+
 ---
 
 ## 0. As-built baseline (what the plan is grounded in)
@@ -30,12 +43,13 @@ From exploring the repo:
 
 > **Discrepancies vs. the task brief** (flagging so the plan isn't built on stale
 > assumptions): (a) the primary interpretation model in `config.py` is
-> `claude-haiku-4-5` — Sonnet is used only for `--refine-rules`; (b) there is no
-> HashiCorp Vault integration or encrypted SQLite mapping store in this clone — the
-> anonymisation mapping is in-process memory, persisted as **plaintext JSON** in
-> `traces.db → llm_calls.anon_mapping`. If those layers exist in another branch/deploy,
-> the integration points below still hold; if not, hardening the mapping store is a
-> candidate work item (noted in Risks, §4.4).
+> `claude-haiku-4-5` — Sonnet is used only for `--refine-rules`. **Resolved (D2):**
+> `think()` moves to Sonnet in Phase 2; Haiku keeps the summary call.
+> (b) there is no HashiCorp Vault integration or encrypted SQLite mapping store in
+> this clone — the anonymisation mapping is in-process memory, persisted as
+> **plaintext JSON** in `traces.db → llm_calls.anon_mapping`. **Open (D6):** whether
+> those layers exist elsewhere is being checked; until answered, the mapping storage
+> and secret handling are frozen — no changes (see decision table above and §4.4).
 
 ---
 
@@ -165,8 +179,18 @@ Key properties of this design:
 
 ### 1.5 Config additions
 
-`config.py`: `SKILL_MAX_TURNS`, `SKILLS_ENABLED` (default off for scheduled runs
-initially), `SKILL_ALLOW_WRITE = []` (explicit allowlist of non-read-only skills).
+`config.py`: `SKILL_MAX_TURNS = 5`, `SKILLS_ENABLED` (default off for scheduled runs
+initially — D5), `SKILL_ALLOW_WRITE = []` (explicit allowlist of non-read-only skills).
+
+**Model split (D2).** `config.MODEL` is currently one constant used by `think()`.
+Phase 2 splits it: `THINK_MODEL = "claude-sonnet-4-6"` (the investigation loop needs
+stronger reasoning and more reliable structured output than Haiku) and the existing
+`SUMMARY_MODEL` (Haiku) unchanged. Consequence: the flat `COST_*_PER_MTOK` constants
+no longer describe both calls — pricing becomes a per-model table
+(`COST = {model_id: {input, output, cache_read, cache_write}}`) and the cost
+computation in `think()` / `finalize()` looks up rates by the model actually used.
+The `token_usage` table already exists per call; add a `model` column so `--usage`
+can break cost down by model.
 
 ---
 
@@ -195,7 +219,22 @@ the agent *reach out* to data it can't see today:
 | SQLite/Postgres MCP server (read-only) | Replace/augment `db_fetcher` against a real warehouse instead of `simulation.db`, without writing bespoke connector code per source |
 | Filesystem server (scoped directory) | Read model-release notes / data-delivery manifests to explain *why* `input_data_share` dropped |
 | Internal API server (custom, ~50 lines with `mcp` SDK) | Pull the real UK market feed instead of the bundled `market_data` table |
-| Slack / email server | Deliver the client summary and RED-alert escalations (write-capable → gated, Phase 4) |
+| Telegram / WhatsApp server (D7) | Deliver the client summary and RED-alert escalations (write-capable → gated, Phase 4) |
+
+**Telegram vs WhatsApp (D7).** Recommendation: **Telegram first.** The Telegram Bot
+API is free, needs only a bot token from @BotFather, and sending a message is a single
+HTTPS call — a custom MCP server (or an existing community one) is trivial, and it can
+be tested end-to-end in a private group the same day. WhatsApp requires the Meta
+WhatsApp Business Cloud API: a Meta business account, a registered phone number, and —
+for business-initiated messages like a weekly verdict push — **pre-approved message
+templates**, since free-form messages are only allowed inside a 24-hour reply window.
+That's days of account setup and an approval loop before the first message sends.
+Plan: ship the Telegram delivery skill in Phase 4; treat WhatsApp as a follow-up that
+reuses the same gated delivery-skill contract once the Meta account exists. Both are
+**untrusted, write-capable** targets: the skill sends only the outbound
+`client_narrative` / verdict text (already real-name-safe by design, since it is
+produced for external clients) and never receives inbound content into the prompt.
+Bot tokens live in `.env` per the D6 guard.
 
 **Phase 5 (optional): the agent is also an MCP server.** Expose `run_review(period)`,
 `get_leaderboard()`, `get_session_summary(id)` as MCP tools so Claude Desktop / Claude
@@ -315,6 +354,10 @@ investigative step is logged, priced, and auditable.
 - Flagged as-built gap (independent of this plan): `llm_calls.anon_mapping` is stored
   in plaintext; if the anonymisation is a real compliance control rather than a bias
   control, encrypting that column is a small standalone hardening item.
+  **⚠️ Frozen pending D6:** whether a Vault / encrypted-mapping layer already exists
+  in another branch or deployment is being checked by the repo owner. Until that
+  answer arrives, no phase may touch the mapping storage, add encryption, or introduce
+  Vault code — MCP credentials use the existing `.env` pattern only.
 
 ### 4.5 Behavioural variance
 
@@ -332,9 +375,9 @@ Each phase is independently shippable and leaves the weekly run in a working sta
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **1. Skill foundation** (no loop change) | `skills/` package: contract, registry, discovery; 3 native read-only skills (`metric_history`, `period_comparison`, `condition_drilldown`); CLI `--skill` runner; unit tests per skill + registry | Skills run deterministically from CLI; `agent.py` untouched except imports; tests green |
-| **2. Agentic think()** | Bounded tool-use loop in `think()` behind `SKILLS_ENABLED` / `--no-skills`; runner-level anonymisation of args/results; 3-tier logging of skill calls; multi-turn cost aggregation + in-loop spend cap; `skills_used` in `rag_audit`; forced-verdict fallback | Backfill sweep with skills on vs off: identical verdict schema, segmented leaderboard renders, cost report shows per-turn rows |
+| **2. Agentic think()** | Bounded tool-use loop in `think()` behind `SKILLS_ENABLED` / `--no-skills`; **`THINK_MODEL` switch to Sonnet + per-model pricing table (D2)**; runner-level anonymisation of args/results; 3-tier logging of skill calls; multi-turn cost aggregation + in-loop spend cap; `skills_used` in `rag_audit`; forced-verdict fallback | Backfill sweep with skills on vs off: identical verdict schema, segmented leaderboard renders, cost report shows per-turn and per-model rows |
 | **3. MCP client (read-only)** | `mcp` dependency; `mcp_servers.yaml` + loader; `MCPSkillAdapter`; first server = local **read-only SQLite MCP server against `simulation.db`** (proves the plumbing with zero new data risk); graceful-degradation handling | Agent runs with the MCP server on and off; outbound-payload anonymisation test passes; docs section explaining how to add a server |
-| **4. External MCP + write skills** | Trust levels enforced; first genuinely external server (market data or filesystem); gated write-capable delivery skill (e.g. Slack summary) behind `SKILL_ALLOW_WRITE`; prompt-injection hardening from §4.4 | RED-alert delivery works end-to-end in a test workspace; injection test suite passes |
+| **4. External MCP + write skills** | Trust levels enforced; first genuinely external server (market data or filesystem); gated write-capable **Telegram delivery skill (D7)** behind `SKILL_ALLOW_WRITE` (WhatsApp follow-up once Meta business account exists); prompt-injection hardening from §4.4 | RED-alert + client-summary delivery works end-to-end in a private Telegram group; injection test suite passes |
 | **5. Polish & optional server mode** | Leaderboard L1/L3 segmentation finalised; `--refine-rules` evidence gatherer learns about skill tags; optionally expose the agent as an MCP server (`run_review`, `get_leaderboard`) | Docs updated (`architecture.md`, `modules.md`); optional: leaderboard queried from Claude Desktop via MCP |
 
 Rough sizing: Phases 1–2 are the core of the "analyst" upgrade and are pure-Python work
