@@ -112,8 +112,13 @@ Retrieval order for reflection: tags → summaries → traces. Only fetch traces
 │   │   ├── human_feedback.py      Human-in-the-loop review storage + recent-override feedback
 │   │   ├── holdout.py             Ground-truth label store for the evaluation harness
 │   │   └── leaderboard.py         Four-level MLOps leaderboard data builder
+│   ├── skills/
+│   │   ├── base.py                Skill contract: Skill / SkillContext / SkillResult / AnonView
+│   │   ├── registry.py            @register_skill decorator + discovery + lookup
+│   │   └── native/                Built-in skills (metric_history, period_comparison,
+│   │                              condition_drilldown) — see docs/skills_layer.md
 │   └── agent/
-│       ├── main.py                CLI entry point (--review/--leaderboard/--refine-rules/--usage/--dry-run/--model)
+│       ├── main.py                CLI entry point (--review/--leaderboard/--refine-rules/--usage/--dry-run/--model/--skill)
 │       ├── agent.py               ModellingAgent: observe → think → act loop
 │       ├── rag.py                 Deterministic Python RAG cross-check
 │       ├── anonymise.py           Per-session company-name anonymisation
@@ -273,6 +278,21 @@ python agent/main.py --usage
 
 Aggregates the `token_usage` table across all past sessions — total and average cost, cumulative token counts, and the 10 most recent runs. Read-only, no agent run.
 
+### Run an analysis skill (no LLM call)
+
+```bash
+python agent/main.py --list-skills
+python agent/main.py --skill metric_history \
+    --skill-args '{"company": "Babyfun", "metric": "wrmsle", "weeks": 12}' \
+    --period 2519
+```
+
+Skills are discrete, deterministic analysis routines (metric trajectories,
+period comparisons, condition drill-downs) that run without an LLM call or
+API key — pure read-only Python. They are the foundation of the agent's
+Phase 2 "analyst" upgrade, where the LLM will be able to invoke them
+mid-review as tools. See [`docs/skills_layer.md`](docs/skills_layer.md).
+
 ### Test without writing to the databases
 
 ```bash
@@ -376,6 +396,8 @@ The leaderboard aggregates all logged runs into four levels:
 ## Further Reading
 
 - [`docs/architecture.md`](docs/architecture.md) — Deep dive on the data pipeline, agent loop, logging hierarchy, and leaderboard design.
+- [`docs/skills_layer.md`](docs/skills_layer.md) — The skills layer: contract, registry, CLI usage, and how to add a new skill.
+- [`docs/development_plan_skills_mcp.md`](docs/development_plan_skills_mcp.md) — Approved plan for the skills layer and MCP integration (phases, decisions, risks).
 - [`docs/modules.md`](docs/modules.md) — Per-file, per-function reference with parameter descriptions and examples.
 - [`src/agent/rules.md`](src/agent/rules.md) — The acceptance rules the LLM reads every run.
 - [`BACKLOG.md`](BACKLOG.md) — Prioritised improvement backlog.

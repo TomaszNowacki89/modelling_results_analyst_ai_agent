@@ -24,6 +24,14 @@ Analyse historical patterns and propose amendments to rules.md:
 Print token usage and cost statistics from all past sessions:
     python -m agent.main --usage
 
+List registered analysis skills (read-only, no API key needed):
+    python -m agent.main --list-skills
+
+Run one skill deterministically and print its result:
+    python -m agent.main --skill metric_history \
+        --skill-args '{"company": "Babyfun", "metric": "wrmsle", "weeks": 12}' \
+        --period 2519
+
 The ``--review`` flag activates the Human-in-the-Loop (HITL) path: after
 the agent prints its RAG verdicts, the CLI prompts an analyst to confirm or
 override each company's colour. Those responses are written to
@@ -44,6 +52,7 @@ import argparse
 import os
 import sqlite3
 import sys
+import textwrap
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -125,6 +134,104 @@ def _periods_in_range(start: int, end: int) -> list[int]:
         periods.append(current)
         current = _offset_period(current, +1)
     return periods
+
+
+def _print_skill_list() -> None:
+    """Print every registered skill with its description (``--list-skills``).
+
+    Discovery happens inside ``get_registry()``, so simply calling it here
+    is enough to import and register every module in ``src/skills/native/``.
+    """
+    from skills import get_registry
+
+    registry = get_registry()
+    print(f"\nRegistered skills ({len(registry)}):\n")
+    for skill in registry.all():
+        # Mark write-capable skills so an operator can see at a glance which
+        # ones are gated behind config.SKILL_ALLOW_WRITE.
+        mode = "read-only" if skill.read_only else "WRITE-CAPABLE"
+        print(f"  {skill.name}  [{mode}]")
+        # Wrap the (LLM-oriented) description to keep terminal output tidy.
+        for line in textwrap.wrap(skill.description, width=76):
+            print(f"      {line}")
+        print()
+
+
+def _run_skill_cli(name: str, raw_args_json: str, period: int | None) -> None:
+    """Run one skill deterministically from the CLI (``--skill``).
+
+    This is the Phase 1 invocation path: no LLM, no anonymisation (the
+    ``SkillContext`` defaults to an identity ``AnonView``), no DB writes.
+    The same ``validate_args → run`` sequence will be reused by the Phase 2
+    tool loop, which is exactly why it lives in the skill contract rather
+    than here.
+
+    Exit codes: ``sys.exit(1)`` on any failure (unknown skill, invalid
+    JSON, schema violation, or a skill-level ``ok=False`` result) so shell
+    scripts and CI can detect a failed invocation.
+
+    Parameters
+    ----------
+    name :
+        Registered skill name (see ``--list-skills``).
+    raw_args_json :
+        JSON object string from ``--skill-args``.
+    period :
+        Optional YYWW from ``--period``; becomes the context's default
+        production period (individual skills may override it via their own
+        ``period`` argument).
+    """
+    import json
+
+    from pydantic import ValidationError
+
+    from skills import SkillContext, get_registry
+
+    registry = get_registry()
+
+    # Step 1: look up the skill.  KeyError's message already lists all
+    # registered names, so it is printed verbatim as the CLI error.
+    try:
+        skill = registry.get(name)
+    except KeyError as exc:
+        print(f"Error: {exc.args[0]}")
+        sys.exit(1)
+
+    # Step 2: parse the raw JSON string into a dict before validation.
+    try:
+        raw_args = json.loads(raw_args_json)
+    except json.JSONDecodeError as exc:
+        print(f"Error: --skill-args is not valid JSON: {exc}")
+        sys.exit(1)
+    if not isinstance(raw_args, dict):
+        print("Error: --skill-args must be a JSON object, e.g. '{\"weeks\": 8}'")
+        sys.exit(1)
+
+    # Step 3: validate against the skill's Pydantic schema.  On failure,
+    # print Pydantic's error report plus the expected fields so the user
+    # can fix the call without reading source code.
+    try:
+        validated = skill.validate_args(raw_args)
+    except ValidationError as exc:
+        print(f"Error: invalid arguments for skill '{name}':\n{exc}\n")
+        fields = ", ".join(skill.input_schema.model_fields)
+        print(f"Expected fields: {fields}")
+        sys.exit(1)
+
+    # Step 4: run with a default (identity-anonymisation) context.  --period
+    # provides the production period; skills fall back to "current week - 1"
+    # when both are absent, matching the agent's own behaviour.
+    result = skill.run(validated, SkillContext(prod_period=period))
+
+    # Step 5: report.  Success prints the prompt-ready content block —
+    # the same text the LLM would receive in Phase 2.
+    if result.ok:
+        print(f"\n[skill: {result.skill}] {result.summary}\n")
+        print(result.content)
+        print()
+    else:
+        print(f"\n[skill: {result.skill}] FAILED — {result.error}\n")
+        sys.exit(1)
 
 
 def main() -> None:
@@ -218,6 +325,36 @@ def main() -> None:
             "compliance is worth the extra cost. Defaults to config.MODEL."
         ),
     )
+    parser.add_argument(
+        "--list-skills",
+        action="store_true",
+        help=(
+            "List all registered analysis skills with their descriptions "
+            "and exit. Read-only; no LLM call and no API key required."
+        ),
+    )
+    parser.add_argument(
+        "--skill",
+        type=str,
+        metavar="NAME",
+        help=(
+            "Run one skill deterministically and print its result (e.g. "
+            "--skill metric_history). Arguments are passed via --skill-args; "
+            "--period sets the default production period. Read-only; no LLM "
+            "call and no API key required."
+        ),
+    )
+    parser.add_argument(
+        "--skill-args",
+        type=str,
+        default="{}",
+        metavar="JSON",
+        help=(
+            "JSON object of arguments for --skill, e.g. "
+            '\'{"company": "Babyfun", "metric": "wrmsle", "weeks": 12}\'. '
+            "Defaults to {} (the skill's own defaults apply)."
+        ),
+    )
     args = parser.parse_args()
 
     if args.model:
@@ -272,6 +409,18 @@ def main() -> None:
     reviewer_id: str | None = _ENV_REVIEWER or None
 
     # ── Dispatch ──────────────────────────────────────────────────────────────
+
+    # Short-circuit: skills modes are purely read-only Python — no LLM call,
+    # no API key, no DB writes.  Handled first so a skill can be run on a
+    # machine with no .env at all.  Imported lazily (inside the branch) so
+    # the ordinary agent path pays no import cost for the skills package.
+    if args.list_skills:
+        _print_skill_list()
+        return
+
+    if args.skill:
+        _run_skill_cli(args.skill, args.skill_args, args.period)
+        return
 
     # Short-circuit: leaderboard is purely read-only — no LLM call needed.
     if args.leaderboard:
