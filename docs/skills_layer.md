@@ -261,27 +261,49 @@ decision D4/D5 conservatism).
 | `SKILL_MAX_TURNS` | `5` | Phase 2: max skill-calling turns before the runner forces a final `submit_rag_decision` (decision D4 — bounds cost and variance). |
 | `SKILL_ALLOW_WRITE` | `[]` | Explicit allowlist of write-capable skill names. Empty = all write-capable skills refused. |
 
-## 9. What changes in Phase 2 (preview)
+## 9. The agentic loop in `think()` (Phase 2 — implemented)
 
-Phase 1 ships the layer with deterministic CLI invocation only; the agent
-loop is untouched. In Phase 2, `think()` becomes a bounded tool-use loop:
+With skills enabled, `ModellingAgent.think()` runs a **bounded tool-use
+loop** on `config.THINK_MODEL` (Sonnet, decision D2) instead of a single
+forced call:
 
 ```
-tools = registry.as_anthropic_tools() + [submit_rag_decision]
-loop (≤ SKILL_MAX_TURNS):
-    model calls submit_rag_decision  → validate LLMDecision, done
-    model calls a skill:
-        args    = skill.validate_args(tool_input)      # aliases arrive
-        result  = skill.run(args, ctx)                 # runner de-aliases via ctx.anon
-        content = anonymise(result.content, mapping)   # runner re-aliases the output
-        log to all three tiers, append tool_result, continue
-budget exhausted → one final call with tool_choice forced to
-submit_rag_decision (exactly today's single-shot behaviour as the fallback)
+tools = [skill tools (read-only or allowlisted)] + [submit_rag_decision]
+loop:
+    force final?  = skills off  OR  skill_turns ≥ SKILL_MAX_TURNS
+                    OR spend cap exceeded
+    tool_choice   = forced submit_rag_decision if forcing, else {"type": "any"}
+    call the LLM  → price the call per model, persist a token_usage row
+    model called submit_rag_decision → validate LLMDecision
+        (schema retry up to LLM_RETRIES, unchanged from pre-Phase-2) → done
+    model called a skill → _run_skill():
+        allowlist gate → validate_args → run(args, ctx) →
+        log tier 2+3 as think.skill.<name> → record in state.skills_used →
+        anonymise(result.content) → append as tool_result (is_error on failure)
 ```
 
-Everything the runner needs is already in the contract: `validate_args` /
-`run` for execution, `to_anthropic_tool()` for the tool list,
-`summary`/`content`/`data` for tier-mapped logging, `read_only` +
-`SKILL_ALLOW_WRITE` for gating, and `AnonView` for the anonymisation
-boundary. See development plan §1.3–§1.4 and §4 for the full design and risk
-analysis.
+Key properties, all covered by `tests/test_think_loop.py`:
+
+- **Skills off (D5 default) = pre-Phase-2 behaviour exactly**: one call,
+  forced verdict tool, no skill tools offered.
+- **The verdict schema never changes** — `LLMDecision` and every downstream
+  consumer (audit log, leaderboard, HITL, refine-rules) work unchanged.
+- **Failures are recoverable**: invalid skill arguments or a failed skill
+  come back to the LLM as an `is_error` tool_result, not a crashed run.
+- **Every call is priced by model** (`config.compute_call_cost` +
+  `MODEL_PRICING`) and the spend cap aborts further investigation while
+  still producing a verdict.
+- **Segmentation**: `skills_used` is stored on the run's `rag_audit` rows,
+  surfaces as `skill:<name>` tags, and splits the L1 leaderboard agreement
+  rate into skills-assisted vs plain — because a skills-assisted LLM sees
+  more than the Python cross-check, its disagreements are not pure drift.
+
+Per-run control from the CLI:
+
+```bash
+python -m agent.main --skills               # enable the loop for this run
+python -m agent.main --no-skills            # force single-shot (backfills/evals)
+python -m agent.main --backfill-range 2501 2519 --skills   # skills-on sweep
+```
+
+Neither flag → `config.SKILLS_ENABLED` decides (ships `False` per D5).

@@ -88,9 +88,15 @@ def _run_single(
     review: bool,
     reviewer_id: str | None = None,
     dry_run: bool = False,
+    use_skills: bool | None = None,
 ) -> None:
-    """Run one full agent cycle for ``period`` (or the current period if None)."""
-    agent = ModellingAgent(dry_run=dry_run)
+    """Run one full agent cycle for ``period`` (or the current period if None).
+
+    ``use_skills`` is the per-run override for the agentic skill loop:
+    ``True``/``False`` from the --skills/--no-skills CLI flags, ``None`` to
+    defer to ``config.SKILLS_ENABLED`` (which per decision D5 defaults off).
+    """
+    agent = ModellingAgent(dry_run=dry_run, use_skills=use_skills)
     decision = agent.run(period=period)
 
     if review and not dry_run:
@@ -320,9 +326,33 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Override the agent model (e.g. claude-sonnet-4-6). Useful for "
-            "one-shot holdout backfills where Sonnet's stronger schema "
-            "compliance is worth the extra cost. Defaults to config.MODEL."
+            "Override the interpretation model for this run (e.g. "
+            "claude-haiku-4-5-20251001 to compare against the cheaper "
+            "model). Defaults to config.THINK_MODEL (Sonnet, decision D2)."
+        ),
+    )
+    # Skills are mutually exclusive per-run overrides: --skills turns the
+    # agentic investigation loop ON, --no-skills forces it OFF (e.g. for
+    # holdout backfills that must stay comparable to pre-skills labels).
+    # Neither flag → config.SKILLS_ENABLED decides (D5 default: off).
+    skills_group = parser.add_mutually_exclusive_group()
+    skills_group.add_argument(
+        "--skills",
+        action="store_true",
+        help=(
+            "Enable the agentic skill loop in think(): the LLM may run "
+            "analysis skills (metric history, period comparison, condition "
+            "drill-down) before submitting its verdict. Bounded by "
+            "config.SKILL_MAX_TURNS and the spend cap."
+        ),
+    )
+    skills_group.add_argument(
+        "--no-skills",
+        action="store_true",
+        help=(
+            "Force the pre-skills single-shot think() even if "
+            "config.SKILLS_ENABLED is true. Use for backfills/evaluations "
+            "that must stay comparable to non-skills runs."
         ),
     )
     parser.add_argument(
@@ -360,8 +390,16 @@ def main() -> None:
     if args.model:
         import config as _config
 
-        _config.MODEL = args.model
-        print(f"[main] Model override: {args.model}")
+        _config.THINK_MODEL = args.model
+        print(f"[main] Think-model override: {args.model}")
+
+    # Collapse the two mutually-exclusive flags into the tri-state that
+    # ModellingAgent expects: True / False / None (= config default).
+    use_skills: bool | None = None
+    if args.skills:
+        use_skills = True
+    elif args.no_skills:
+        use_skills = False
 
     # ── Apply .env defaults where CLI flags weren't explicitly supplied ────────
 
@@ -451,7 +489,13 @@ def main() -> None:
             print(f"\n{'─' * 40}")
             print(f"  Backfilling period {p} ...")
             print(f"{'─' * 40}")
-            _run_single(period=p, review=False, reviewer_id=None, dry_run=args.dry_run)
+            _run_single(
+                period=p,
+                review=False,
+                reviewer_id=None,
+                dry_run=args.dry_run,
+                use_skills=use_skills,
+            )
         print(f"\nBackfill complete. {len(periods)} period(s) written to the database.")
         return
 
@@ -461,6 +505,7 @@ def main() -> None:
         review=args.review,
         reviewer_id=reviewer_id,
         dry_run=args.dry_run,
+        use_skills=use_skills,
     )
 
 

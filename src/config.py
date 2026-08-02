@@ -1,10 +1,16 @@
 # Central configuration — single source of truth for model IDs, pricing, and tuning parameters.
 # Import from here rather than hard-coding values in individual modules.
 
-# Primary agent model: Haiku 4.5 is fast and cost-efficient for structured-output RAG verdicts.
-MODEL = "claude-haiku-4-5-20251001"
+# Primary interpretation model for think() — Sonnet per decision D2: the
+# Phase 2 investigation loop (multi-turn tool use + structured verdicts)
+# needs stronger reasoning and more reliable structured output than Haiku,
+# which proved shaky at returning stable tool-input schemas.
+# Side benefit: Sonnet's prompt-cache activation minimum is 1,024 tokens
+# (vs Haiku's 4,096), so the ~2,600-token rules.md system block now
+# actually caches within a session's retry/tool loop.
+THINK_MODEL = "claude-sonnet-4-6"
 
-# Summary generation (cheap one-paragraph call at the end of each session).
+# Summary generation stays on Haiku (cheap one-paragraph call per session).
 SUMMARY_MODEL = "claude-haiku-4-5-20251001"
 SUMMARY_TOKENS = 150
 
@@ -28,10 +34,11 @@ LLM_RETRIES = 5
 LLM_TEMPERATURE = 0
 
 # ── Skills layer (development plan §1.5, decisions D4/D5) ──────────────────
-# Master switch for the Phase 2 agentic tool loop in think().  Phase 1 ships
-# with the loop not yet implemented, and per decision D5 the scheduled weekly
-# run keeps skills OFF until segmented leaderboard data builds confidence.
-# The CLI --skill runner works regardless of this flag (it never calls the LLM).
+# Master switch for the agentic tool loop in think().  Per decision D5 the
+# scheduled weekly run keeps skills OFF by default until segmented
+# leaderboard data builds confidence; enable per-run with --skills (or flip
+# this constant once trusted).  The CLI --skill runner works regardless of
+# this flag (it never calls the LLM).
 SKILLS_ENABLED = False
 
 # Maximum number of skill-calling turns think() may take before the runner
@@ -44,10 +51,54 @@ SKILL_MAX_TURNS = 5
 # Read-only skills never need to be listed here.
 SKILL_ALLOW_WRITE: list[str] = []
 
-# Approximate token pricing for MODEL (USD per million tokens).
-# Last verified: 2026-06 — check platform.claude.com/docs/en/pricing before quoting costs.
-COST_LAST_VERIFIED = "2026-06"
-COST_INPUT_PER_MTOK = 1.00
-COST_OUTPUT_PER_MTOK = 5.00
-COST_CACHE_READ_PER_MTOK = 0.10  # cache-read tokens billed at ~10% of input rate
-COST_CACHE_WRITE_PER_MTOK = 1.25  # cache-write tokens billed at 1.25× input rate
+# ── Per-model token pricing (USD per million tokens) ───────────────────────
+# The D2 model split (Sonnet for think(), Haiku for the summary) means one
+# flat set of COST_* constants can no longer describe both calls — pricing
+# is now a per-model table, and cost computation looks up rates by the model
+# that actually served the call.  Multipliers follow the standard billing
+# rules: cache reads ≈ 10% of the input rate, 5-minute-TTL cache writes are
+# 1.25× the input rate.
+# Last verified: 2026-08 — check platform.claude.com/docs/en/pricing before quoting costs.
+COST_LAST_VERIFIED = "2026-08"
+MODEL_PRICING: dict[str, dict[str, float]] = {
+    "claude-sonnet-4-6": {
+        "input": 3.00,
+        "output": 15.00,
+        "cache_read": 0.30,
+        "cache_write": 3.75,
+    },
+    "claude-haiku-4-5-20251001": {
+        "input": 1.00,
+        "output": 5.00,
+        "cache_read": 0.10,
+        "cache_write": 1.25,
+    },
+}
+
+# Fallback rates for a model missing from MODEL_PRICING (e.g. a one-off
+# --model override): the most expensive known entry, so estimated cost
+# errs high rather than silently under-reporting spend.
+_FALLBACK_PRICING = MODEL_PRICING["claude-sonnet-4-6"]
+
+
+def compute_call_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
+    """Estimate the USD cost of one LLM call, priced by the model that ran it.
+
+    ``input_tokens`` must be the NON-cached portion (total input minus
+    cache reads) — the same convention the previous inline computation in
+    ``agent.think()`` used.  Cache-read and cache-creation tokens are billed
+    at their own per-model rates.
+    """
+    rates = MODEL_PRICING.get(model, _FALLBACK_PRICING)
+    return (
+        input_tokens * rates["input"] / 1_000_000
+        + output_tokens * rates["output"] / 1_000_000
+        + cache_read_tokens * rates["cache_read"] / 1_000_000
+        + cache_creation_tokens * rates["cache_write"] / 1_000_000
+    )

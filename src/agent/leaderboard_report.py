@@ -155,6 +155,27 @@ def print_leaderboard(lb: Leaderboard | None = None) -> None:
             "LLM / Python", a.llm_python_rate, a.llm_python_agreed, a.llm_python_total
         )
     )
+    # Segmented view (Phase 2): shown only once skills-assisted verdicts
+    # exist, because until then the segments are just the overall rate.
+    # A skills-assisted LLM sees more data than the Python cross-check, so
+    # its disagreement is not pure drift — compare segments, don't pool them.
+    if a.skills_total:
+        print(
+            _agreement_line(
+                "  · skills-assisted",
+                a.skills_rate,
+                a.skills_agreed,
+                a.skills_total,
+            )
+        )
+        print(
+            _agreement_line(
+                "  · plain (no skills)",
+                a.plain_rate,
+                a.plain_agreed,
+                a.plain_total,
+            )
+        )
     print(
         _agreement_line(
             "Human / LLM", a.human_llm_rate, a.human_llm_agreed, a.human_llm_total
@@ -252,10 +273,11 @@ def print_usage_report() -> None:
       * A rolling list of the 10 most recent sessions (newest first) showing
         production period, token breakdown, and per-session cost.
 
-    The ``cache_read_tokens`` figure is the observable signal that Haiku's
-    4,096-token prompt-cache threshold has been crossed; a non-zero value
-    means the stable system-prompt prefix (rules + few-shot) is being served
-    from cache, reducing per-run input costs by ~90 %.
+    The ``cache_read_tokens`` figure is the observable signal that the
+    think-model's prompt-cache threshold has been crossed (1,024 tokens on
+    Sonnet 4.6); a non-zero value means the stable system-prompt prefix
+    (rules + few-shot) is being served from cache, reducing per-call input
+    costs by ~90 %.
 
     Examples
     --------
@@ -284,6 +306,14 @@ def print_usage_report() -> None:
         f"{cache_tok:,}" if cache_tok else "0  (cache threshold not yet crossed)"
     )
     print(f"    Cache reads        : {cache_label}")
+
+    # Per-model cost breakdown (Phase 2 / D2: think() on Sonnet, summary on
+    # Haiku).  Rows logged before the model column existed show as 'unknown'.
+    if report.get("by_model"):
+        print("\n  Cost by model:")
+        for row in report["by_model"]:
+            cost = row["cost"] or 0.0
+            print(f"    {row['model']:<32} {row['calls']:>5} call(s)  ${cost:.4f}")
 
     print(f"\n{'─' * _W}")
     print("  Recent sessions (newest first):")

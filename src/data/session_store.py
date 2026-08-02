@@ -115,7 +115,8 @@ CREATE TABLE IF NOT EXISTS token_usage (
     output_tokens         INTEGER NOT NULL,
     cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    estimated_cost_usd    REAL    NOT NULL
+    estimated_cost_usd    REAL    NOT NULL,
+    model                 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
 CREATE INDEX IF NOT EXISTS idx_token_usage_period  ON token_usage(prod_period);
@@ -217,6 +218,10 @@ class SessionStore:
         with sqlite3.connect(TRACES_DB) as conn:
             for migration in (
                 "ALTER TABLE llm_calls ADD COLUMN anon_mapping TEXT",
+                # Phase 2 (decision D2): think() and the summary now run on
+                # different models, so each usage row records which model it
+                # was billed against — --usage breaks cost down per model.
+                "ALTER TABLE token_usage ADD COLUMN model TEXT",
                 (
                     "CREATE TABLE IF NOT EXISTS token_usage ("
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -512,6 +517,7 @@ class SessionStore:
         cache_read_tokens: int,
         cache_creation_tokens: int,
         estimated_cost_usd: float,
+        model: str | None = None,
     ) -> None:
         """Persist one token-usage row per agent run to the ``token_usage`` table.
 
@@ -536,9 +542,11 @@ class SessionStore:
             Tokens written into the cache on the first call of a session
             (one-off cost; cheaper than repeated full input).
         estimated_cost_usd :
-            Computed cost in US dollars using the per-token rates from
-            ``config.py`` (``COST_INPUT_PER_MTOK``, ``COST_OUTPUT_PER_MTOK``,
-            ``COST_CACHE_READ_PER_MTOK``).
+            Computed cost in US dollars using the per-model rates from
+            ``config.MODEL_PRICING`` (via ``config.compute_call_cost``).
+        model :
+            Model ID that served this call (e.g. ``config.THINK_MODEL``).
+            ``None`` only for legacy rows written before the D2 model split.
 
         Examples
         --------
@@ -555,8 +563,8 @@ class SessionStore:
                    (session_id, prod_period, logged_at,
                     input_tokens, output_tokens,
                     cache_read_tokens, cache_creation_tokens,
-                    estimated_cost_usd)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                    estimated_cost_usd, model)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     self.session_id,
                     prod_period,
@@ -566,6 +574,7 @@ class SessionStore:
                     cache_read_tokens,
                     cache_creation_tokens,
                     estimated_cost_usd,
+                    model,
                 ),
             )
             conn.commit()
@@ -645,6 +654,18 @@ def fetch_token_usage_report() -> dict:
                FROM token_usage
                ORDER BY id DESC LIMIT 10""").fetchall()
 
+        # Per-model cost breakdown (D2: think() on Sonnet, summary on Haiku).
+        # The model column arrived via migration, so a traces.db written by an
+        # older version — and never touched by SessionStore since — may lack
+        # it; degrade to an empty breakdown rather than crashing --usage.
+        try:
+            by_model_rows = conn.execute("""SELECT COALESCE(model, 'unknown') AS model,
+                          COUNT(*)                 AS calls,
+                          SUM(estimated_cost_usd)  AS cost
+                   FROM token_usage GROUP BY model ORDER BY cost DESC""").fetchall()
+        except sqlite3.OperationalError:
+            by_model_rows = []
+
     n = totals["sessions"] or 0
     cost = totals["cost"] or 0.0
     return {
@@ -654,6 +675,7 @@ def fetch_token_usage_report() -> dict:
         "total_input_tokens": totals["inp"] or 0,
         "total_output_tokens": totals["out"] or 0,
         "total_cache_read_tokens": totals["cached"] or 0,
+        "by_model": [dict(r) for r in by_model_rows],
         "recent": [dict(r) for r in recent],
     }
 
@@ -703,6 +725,15 @@ def _generate_tags(state, llm_decision) -> list[str]:
     True
     """
     tags = [f"period:{state.python_rag.prod_period}"]
+
+    # Skill-invocation tags (Phase 2, plan §1.4): one tag per DISTINCT skill
+    # used during think(), preserving first-use order.  getattr with a default
+    # keeps this backward-compatible with states that pre-date the field.
+    seen_skills: set = set()
+    for skill_name in getattr(state, "skills_used", []) or []:
+        if skill_name not in seen_skills:
+            seen_skills.add(skill_name)
+            tags.append(f"skill:{skill_name}")
 
     # Build a Python-verdict lookup so we can tag agreement per company
     # without a nested loop.

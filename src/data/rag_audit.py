@@ -81,12 +81,25 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
     ``log_rag_run`` invocation is safe and avoids a separate schema-migration
     layer for this simple single-table database.
 
+    Also applies the Phase 2 ``skills_used`` migration: a JSON array of the
+    skill names invoked during think() for this run's verdicts.  Recording it
+    per row is what lets the leaderboard SEGMENT agreement rates into
+    skills-assisted vs plain runs (plan §4.3) — a skills-assisted LLM sees
+    more than the Python cross-check does, so its disagreements mean
+    something different and must not be pooled blindly.
+
     Parameters
     ----------
     conn :
         Open SQLite connection (not yet committed).
     """
     conn.execute(_DDL)
+    # ALTER TABLE has no IF NOT EXISTS in SQLite — catch the OperationalError
+    # that fires when the column already exists (same idiom as SessionStore).
+    try:
+        conn.execute("ALTER TABLE rag_audit ADD COLUMN skills_used TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     conn.commit()
 
 
@@ -95,6 +108,7 @@ def log_rag_run(
     llm_results: list[dict],
     python_results: list[dict],
     db_path: Path = DB_PATH,
+    skills_used: list[str] | None = None,
 ) -> None:
     """Persist one audit row per company for a single agent run.
 
@@ -117,6 +131,11 @@ def log_rag_run(
         Same structure as ``llm_results`` for the Python RAG engine output.
     db_path :
         Path to the audit SQLite database (default: ``data/rag_audit.db``).
+    skills_used :
+        Names of the skills the LLM invoked during think() for this run,
+        in call order (may contain repeats).  Stored as a JSON array on every
+        row of the run; ``None``/empty means a plain (non-skills) run and is
+        stored as NULL so segmentation queries can use ``skills_used IS NULL``.
 
     Examples
     --------
@@ -139,6 +158,11 @@ def log_rag_run(
     python_by_company = {r["company"]: r for r in python_results}
     now = datetime.now(timezone.utc).isoformat()
 
+    # Serialise once for the whole run: skills apply to the run, not to one
+    # company, so every row of this run carries the same value.  NULL (not
+    # "[]") for plain runs keeps segmentation queries simple.
+    skills_json = json.dumps(skills_used) if skills_used else None
+
     rows = []
     for llm in llm_results:
         company = llm["company"]
@@ -155,6 +179,7 @@ def log_rag_run(
                 py.get("justification"),
                 json.dumps(llm.get("conditions", {})),
                 json.dumps(py.get("conditions", {})),
+                skills_json,
             )
         )
 
@@ -165,8 +190,8 @@ def log_rag_run(
                (logged_at, prod_period, company,
                 llm_color, python_color, agreed,
                 llm_justification, python_justification,
-                llm_conditions, python_conditions)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                llm_conditions, python_conditions, skills_used)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             rows,
         )
         conn.commit()

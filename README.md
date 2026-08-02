@@ -289,9 +289,25 @@ python agent/main.py --skill metric_history \
 
 Skills are discrete, deterministic analysis routines (metric trajectories,
 period comparisons, condition drill-downs) that run without an LLM call or
-API key — pure read-only Python. They are the foundation of the agent's
-Phase 2 "analyst" upgrade, where the LLM will be able to invoke them
-mid-review as tools. See [`docs/skills_layer.md`](docs/skills_layer.md).
+API key — pure read-only Python. See [`docs/skills_layer.md`](docs/skills_layer.md).
+
+### Run the agent as an analyst (agentic skill loop)
+
+```bash
+python agent/main.py --skills
+```
+
+With `--skills`, the LLM may invoke the same skills mid-review as tools —
+investigating a borderline metric's history or drilling into a condition
+before committing to its verdict. The loop is bounded (`SKILL_MAX_TURNS`,
+spend cap) and always ends in the same structured verdict; the report gains
+an "Investigations" section, and the leaderboard segments LLM/Python
+agreement into skills-assisted vs plain runs. `--no-skills` forces the
+classic single-shot review (use for backfills that must stay comparable).
+The scheduled weekly run keeps skills off by default until enabled in
+`config.SKILLS_ENABLED`. Interpretation runs on Sonnet
+(`config.THINK_MODEL`); the session summary stays on Haiku — `--usage`
+breaks cost down per model.
 
 ### Test without writing to the databases
 

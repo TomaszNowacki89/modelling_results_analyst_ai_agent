@@ -99,6 +99,16 @@ class AgreementStats(BaseModel):
     human_python_total: Optional[int] = None
     human_python_agreed: Optional[int] = None
     human_python_rate: Optional[float] = None
+    # ── Skills segmentation (Phase 2, plan §4.3) ───────────────────────────
+    # A skills-assisted LLM sees more than the Python cross-check, so its
+    # disagreement rate means something different from a plain run's — the
+    # two must be reportable separately.  None = no rows in that segment.
+    skills_total: Optional[int] = None
+    skills_agreed: Optional[int] = None
+    skills_rate: Optional[float] = None
+    plain_total: Optional[int] = None
+    plain_agreed: Optional[int] = None
+    plain_rate: Optional[float] = None
 
 
 class ConditionFailure(BaseModel):
@@ -330,13 +340,25 @@ def _audit_rows(audit_db: Path) -> list[dict]:
         return []
     with sqlite3.connect(audit_db) as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """SELECT prod_period, company, llm_color, python_color, agreed,
-                      llm_justification, python_justification,
-                      llm_conditions, python_conditions, logged_at
-               FROM rag_audit ORDER BY logged_at"""
-        ).fetchall()
-    return [dict(r) for r in rows]
+        # skills_used arrived via migration (Phase 2); a database written by
+        # an older version and never migrated lacks the column, so fall back
+        # to the pre-Phase-2 column list and default the field to None.
+        try:
+            rows = conn.execute(
+                """SELECT prod_period, company, llm_color, python_color, agreed,
+                          llm_justification, python_justification,
+                          llm_conditions, python_conditions, logged_at,
+                          skills_used
+                   FROM rag_audit ORDER BY logged_at"""
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                """SELECT prod_period, company, llm_color, python_color, agreed,
+                          llm_justification, python_justification,
+                          llm_conditions, python_conditions, logged_at
+                   FROM rag_audit ORDER BY logged_at"""
+            ).fetchall()
+    return [{**dict(r), "skills_used": dict(r).get("skills_used")} for r in rows]
 
 
 def _human_rows(session_db: Path) -> list[dict]:
@@ -455,6 +477,15 @@ def _build_agreement(audit: list[dict], human: list[dict]) -> AgreementStats:
     total = len(audit)
     agreed = sum(1 for r in audit if r["agreed"])
 
+    # Skills segmentation (Phase 2): a non-NULL skills_used marks a
+    # skills-assisted verdict.  Rates are pooled overall AND per segment so
+    # the drift alert's premise (LLM and Python saw the same inputs) can be
+    # checked against the segment where it actually holds.
+    skills_rows = [r for r in audit if r.get("skills_used")]
+    plain_rows = [r for r in audit if not r.get("skills_used")]
+    s_total, s_agreed = len(skills_rows), sum(1 for r in skills_rows if r["agreed"])
+    p_total, p_agreed = len(plain_rows), sum(1 for r in plain_rows if r["agreed"])
+
     # Aggregate human agreement columns — these are stored as integers (0/1)
     # so SUM() equivalent is just Python's ``sum()``.
     h_llm_agreed = h_py_agreed = 0
@@ -467,6 +498,14 @@ def _build_agreement(audit: list[dict], human: list[dict]) -> AgreementStats:
         llm_python_total=total,
         llm_python_agreed=agreed,
         llm_python_rate=_rate(agreed, total),
+        # Segment fields stay None when a segment is empty (mirrors the
+        # human-review Optional convention: "no data" ≠ "0% agreement").
+        skills_total=s_total or None,
+        skills_agreed=s_agreed if s_total else None,
+        skills_rate=_rate(s_agreed, s_total) if s_total else None,
+        plain_total=p_total or None,
+        plain_agreed=p_agreed if p_total else None,
+        plain_rate=_rate(p_agreed, p_total) if p_total else None,
         # Use ``or None`` so the Optional fields remain None (not 0) when
         # no human reviews exist — callers distinguish "zero reviews" from
         # "zero agreement" this way.

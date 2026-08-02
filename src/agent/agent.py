@@ -52,6 +52,11 @@ from data.session_store import SessionStore, _now
 from data.stats import StatisticalAssessment, fetch_statistical_assessment
 from data.trend import MarketTrendAssessment, compute_market_trend
 
+# Skills layer (Phase 2): importing only the public API here triggers no
+# skill discovery — get_registry() does that lazily, and only when skills
+# are actually enabled for this agent instance.
+from skills import AnonView, SkillContext, get_registry
+
 # Load environment variables from .env file
 load_dotenv()
 
@@ -223,6 +228,11 @@ class AgentState:
         in the same randomised sequence, eliminating position-based LLM bias.
     run_cost_usd :
         Cumulative estimated USD cost of all LLM calls in this session.
+    skills_used :
+        Names of the skills invoked during ``think()``, in call order
+        (repeats preserved).  Empty for plain (non-skills) runs.  Consumed
+        by ``act()`` for the report + ``rag_audit`` row and by
+        ``SessionStore.finalize`` for ``skill:<name>`` tags.
     """
 
     data: ProductionData
@@ -234,6 +244,7 @@ class AgentState:
     anon_mapping: dict = field(default_factory=dict)
     shuffled_companies: list = field(default_factory=list)
     run_cost_usd: float = field(default=0.0)
+    skills_used: list = field(default_factory=list)
 
 
 # ------------------------------------------------------------------
@@ -263,11 +274,21 @@ class ModellingAgent:
         >>> agent.act(state)
     """
 
-    def __init__(self, dry_run: bool = False) -> None:
+    def __init__(self, dry_run: bool = False, use_skills: bool | None = None) -> None:
         """Initialise the Anthropic client, load rules, and create a new session store.
 
         ``max_retries=3`` means transient HTTP errors (rate-limit 429, network
         timeouts) are retried automatically with exponential back-off.
+
+        Parameters
+        ----------
+        dry_run :
+            Skip all database writes (LLM calls still happen).
+        use_skills :
+            Enable the agentic skill loop in ``think()``.  ``None`` (default)
+            defers to ``config.SKILLS_ENABLED`` — which per decision D5 ships
+            ``False``, so the scheduled weekly run stays single-shot until
+            skills are explicitly turned on (CLI ``--skills`` flag).
 
         Raises
         ------
@@ -278,6 +299,31 @@ class ModellingAgent:
         self._client = anthropic.Anthropic(
             api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=3
         )
+
+        # ── Skills layer (Phase 2) ─────────────────────────────────────────
+        # Resolve the per-run switch against the config default, then build
+        # the Anthropic tool list ONCE at startup: registry order is sorted
+        # (stable prompt-cache key) and the set must not change mid-session
+        # (a changed tool list would invalidate the cache prefix).
+        self._skills_enabled = (
+            config.SKILLS_ENABLED if use_skills is None else use_skills
+        )
+        self._skill_registry = None
+        self._skill_tools: list[dict] = []
+        if self._skills_enabled:
+            self._skill_registry = get_registry()
+            # Gate at tool-list construction: write-capable skills that are
+            # not explicitly allowlisted are never even offered to the LLM.
+            # (_run_skill re-checks at execution time as defence in depth.)
+            self._skill_tools = [
+                skill.to_anthropic_tool()
+                for skill in self._skill_registry.all()
+                if skill.read_only or skill.name in config.SKILL_ALLOW_WRITE
+            ]
+            print(
+                f"[skills: {len(self._skill_tools)} available, "
+                f"max {config.SKILL_MAX_TURNS} investigation turn(s)]"
+            )
 
         # Read the entire rules document into memory once at startup so
         # every call to think() uses the same snapshot for the session.
@@ -414,11 +460,18 @@ class ModellingAgent:
     def think(self, state: AgentState) -> LLMDecision:
         """Call the LLM with the pre-computed metrics and return a structured verdict.
 
-        Uses Anthropic tool use with ``tool_choice`` forced to
-        ``submit_rag_decision``, whose ``input_schema`` is the
-        ``LLMDecision`` JSON schema.  The model must populate the tool
-        input — it cannot return free text.  A retry loop (up to
-        ``config.LLM_RETRIES``) re-attempts on ``ValidationError``.
+        Phase 2: this is a **bounded tool-use loop**.  When skills are
+        enabled, the LLM may invoke registered analysis skills (metric
+        history, period comparison, condition drill-down, …) to investigate
+        before committing to a verdict — up to ``config.SKILL_MAX_TURNS``
+        turns, after which (or when the spend cap is hit) the final
+        ``submit_rag_decision`` call is forced.  With skills disabled
+        (decision D5 default) the loop degenerates to exactly the pre-Phase-2
+        behaviour: one call with ``tool_choice`` forced to the verdict tool.
+
+        The verdict schema is unchanged either way: ``LLMDecision`` via
+        Anthropic tool use, validated with Pydantic and retried up to
+        ``config.LLM_RETRIES`` times on ``ValidationError``.
 
         ``temperature=0`` minimises run-to-run variance for a fixed prompt:
         running the same week twice should normally produce the same colours,
@@ -474,10 +527,10 @@ class ModellingAgent:
         #    block so the rules cache key is unaffected by override updates.
         #    Also cached within the retry loop.
         #
-        # Activation threshold: Haiku 4.5 requires ≥ 4,096 tokens before
-        # server-side caching activates.  Rules alone are ~2,600 tokens; the
-        # combined rules + few-shot prefix crosses the threshold once a handful
-        # of overrides have accumulated.
+        # Activation threshold: Sonnet 4.6 (THINK_MODEL since D2) caches
+        # prefixes ≥ 1,024 tokens, so the ~2,600-token rules block activates
+        # on its own — a material improvement over Haiku's 4,096 minimum.
+        # Within a skill loop, every iteration re-reads the cached prefix.
         system_blocks = [
             {
                 "type": "text",
@@ -498,61 +551,137 @@ class ModellingAgent:
                 }
             )
 
+        # ── Tool definitions ──────────────────────────────────────────────
+        # The verdict tool is always last; skill tools (empty list when
+        # skills are disabled) precede it.  The combined list is stable for
+        # the whole session, keeping the prompt-cache prefix intact.
+        submit_tool = {
+            "name": "submit_rag_decision",
+            "description": (
+                "Submit the structured RAG verdict for all companies. "
+                "IMPORTANT: `verdicts` MUST be a JSON array of objects "
+                "(not a stringified JSON array). `narrative` and "
+                "`client_narrative` MUST be top-level string fields "
+                "on the tool input — do not nest them inside `verdicts` "
+                "and do not return any field as a JSON-encoded string."
+            ),
+            "input_schema": LLMDecision.model_json_schema(),
+        }
+        tools = self._skill_tools + [submit_tool]
+
+        # Context handed to every skill call this session: the production
+        # period, the anonymisation view (skills translate alias↔real via
+        # it), and the live AgentState for metric reuse.
+        skill_ctx = SkillContext(
+            prod_period=state.python_rag.prod_period,
+            anon=AnonView(state.anon_mapping),
+            state=state,
+        )
+
+        # ── Bounded tool-use loop (plan §1.3) ─────────────────────────────
+        # Each iteration = one LLM call.  The model must call SOME tool
+        # (tool_choice is never "auto"): either a skill — executed, logged,
+        # and appended as a tool_result — or submit_rag_decision, which ends
+        # the loop.  Three conditions force the final verdict: skills
+        # disabled (degenerates to today's single forced call), the
+        # investigation-turn budget spent (D4), or the spend cap exceeded.
+        # Schema-validation failures retry the SAME request state up to
+        # LLM_RETRIES times, exactly as before Phase 2.
+        messages: list[dict] = [{"role": "user", "content": prompt}]
+        skill_turns = 0
+        schema_failures = 0
         last_error: Exception | None = None
         last_raw_input: object = None
-        for attempt in range(config.LLM_RETRIES):
+        decision: LLMDecision | None = None
+
+        while True:
+            force_submit = (
+                not self._skill_tools
+                or skill_turns >= config.SKILL_MAX_TURNS
+                or self._spend_cap_exceeded(state)
+            )
+            tool_choice = (
+                {"type": "tool", "name": "submit_rag_decision"}
+                if force_submit
+                else {"type": "any"}
+            )
+
             response = self._client.messages.create(  # type: ignore[call-overload]
-                model=config.MODEL,
+                model=config.THINK_MODEL,
                 max_tokens=4096,
                 temperature=config.LLM_TEMPERATURE,
                 system=system_blocks,
-                tools=[
-                    {
-                        "name": "submit_rag_decision",
-                        "description": (
-                            "Submit the structured RAG verdict for all companies. "
-                            "IMPORTANT: `verdicts` MUST be a JSON array of objects "
-                            "(not a stringified JSON array). `narrative` and "
-                            "`client_narrative` MUST be top-level string fields "
-                            "on the tool input — do not nest them inside `verdicts` "
-                            "and do not return any field as a JSON-encoded string."
-                        ),
-                        "input_schema": LLMDecision.model_json_schema(),
-                    }
-                ],
-                tool_choice={"type": "tool", "name": "submit_rag_decision"},
-                messages=[{"role": "user", "content": prompt}],
+                tools=tools,
+                tool_choice=tool_choice,
+                messages=messages,
             )
-            try:
-                tool_block = next(b for b in response.content if b.type == "tool_use")
-                raw_input = tool_block.input
-                last_raw_input = raw_input
-                if isinstance(raw_input, str):
-                    import json as _json
 
-                    raw_input = _json.loads(raw_input)
-                decision = LLMDecision.model_validate(raw_input)
-                break
-            except (StopIteration, ValidationError, ValueError) as exc:
-                last_error = exc
-                print(
-                    f"[think] attempt {attempt + 1}/{config.LLM_RETRIES} "
-                    f"failed schema validation: {type(exc).__name__}: {exc}"
-                )
+            # Cost + token accounting per call — the loop makes 1..N calls,
+            # and each one must be priced (by model) and persisted.
+            self._track_usage(state, response)
+
+            tool_block = next(
+                (b for b in response.content if b.type == "tool_use"), None
+            )
+
+            if tool_block is None or tool_block.name == "submit_rag_decision":
+                # ── Final-verdict path (with the pre-Phase-2 retry logic) ──
                 try:
-                    import json as _json
+                    if tool_block is None:
+                        raise ValueError("no tool_use block in LLM response")
+                    raw_input = tool_block.input
+                    last_raw_input = raw_input
+                    if isinstance(raw_input, str):
+                        import json as _json
 
-                    preview = _json.dumps(last_raw_input)[:2000]
-                except Exception:
-                    preview = repr(last_raw_input)[:2000]
-                print(f"[think] raw tool input (truncated): {preview}")
-                continue
-        else:
-            raise RuntimeError(
-                f"LLM failed to return a valid structured response after "
-                f"{config.LLM_RETRIES} attempts. Last raw input: "
-                f"{repr(last_raw_input)[:1000]}"
-            ) from last_error
+                        raw_input = _json.loads(raw_input)
+                    decision = LLMDecision.model_validate(raw_input)
+                    break
+                except (ValidationError, ValueError) as exc:
+                    last_error = exc
+                    schema_failures += 1
+                    print(
+                        f"[think] attempt {schema_failures}/{config.LLM_RETRIES} "
+                        f"failed schema validation: {type(exc).__name__}: {exc}"
+                    )
+                    try:
+                        import json as _json
+
+                        preview = _json.dumps(last_raw_input)[:2000]
+                    except Exception:
+                        preview = repr(last_raw_input)[:2000]
+                    print(f"[think] raw tool input (truncated): {preview}")
+                    if schema_failures >= config.LLM_RETRIES:
+                        raise RuntimeError(
+                            f"LLM failed to return a valid structured response after "
+                            f"{config.LLM_RETRIES} attempts. Last raw input: "
+                            f"{repr(last_raw_input)[:1000]}"
+                        ) from last_error
+                    continue  # retry: same messages, next iteration
+
+            else:
+                # ── Skill-call path ────────────────────────────────────────
+                # Execute the skill, then extend the conversation with the
+                # assistant turn and the tool_result so the next LLM call
+                # sees the investigation so far.
+                result_content, ok = self._run_skill(tool_block, state, skill_ctx)
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_block.id,
+                                "content": result_content,
+                                # is_error lets the LLM distinguish "data
+                                # says X" from "your call failed, adjust it".
+                                "is_error": not ok,
+                            }
+                        ],
+                    }
+                )
+                skill_turns += 1
 
         # Reverse the anonymisation: the LLM responded with aliases in both
         # the structured ``company`` fields and the free-text narratives.
@@ -563,44 +692,32 @@ class ModellingAgent:
 
         duration_ms = int((time.monotonic() - t) * 1000)
 
+        # Per-call token accounting already happened inside the loop via
+        # _track_usage(); what remains here is the once-per-think() logging.
         usage = response.usage
-        cache_read_tok = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_creation_tok = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        # Non-cached input = total input minus the tokens already in cache.
-        regular_in_tok = max(0, usage.input_tokens - cache_read_tok)
-        call_cost = (
-            regular_in_tok * config.COST_INPUT_PER_MTOK / 1_000_000
-            + usage.output_tokens * config.COST_OUTPUT_PER_MTOK / 1_000_000
-            + cache_read_tok * config.COST_CACHE_READ_PER_MTOK / 1_000_000
-            # Cache-write tokens are billed at 1.25× the standard input rate;
-            # omitting this understates cost on the first run of each session.
-            + cache_creation_tok * config.COST_CACHE_WRITE_PER_MTOK / 1_000_000
-        )
-        state.run_cost_usd += call_cost
-
-        spend_cap = os.getenv("ANTHROPIC_SPEND_CAP_USD")
-        if spend_cap and state.run_cost_usd > float(spend_cap):
-            print(
-                f"[WARNING] Estimated run cost ${state.run_cost_usd:.4f} exceeds "
-                f"ANTHROPIC_SPEND_CAP_USD=${spend_cap}"
-            )
-
         verdicts_str = ", ".join(
             f"{v.company}:{v.color.value}" for v in decision.verdicts
+        )
+        skills_note = (
+            f" Skills used: {', '.join(state.skills_used)}."
+            if state.skills_used
+            else ""
         )
 
         if not self._dry_run:
             self._store.log_step(
                 "think",
                 t0,
-                f"LLM assigned colours: {verdicts_str}. "
-                f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out.",
+                f"LLM assigned colours: {verdicts_str}.{skills_note} "
+                f"Final call tokens: {usage.input_tokens} in / "
+                f"{usage.output_tokens} out.",
             )
             self._store.log_llm_call(
                 step_name="think",
-                model=config.MODEL,
+                model=config.THINK_MODEL,
                 # Log the anonymised prompt — the anon_mapping column allows
-                # reconstruction of the real prompt during debugging.
+                # reconstruction of the real prompt during debugging.  Skill
+                # exchanges are logged separately as think.skill.* traces.
                 prompt=prompt,
                 response=decision.model_dump_json(),
                 input_tokens=usage.input_tokens,
@@ -608,6 +725,48 @@ class ModellingAgent:
                 duration_ms=duration_ms,
                 anon_mapping=state.anon_mapping if state.anon_mapping else None,
             )
+
+        return decision
+
+    # ------------------------------------------------------------------
+    # Think helpers — usage tracking and skill execution
+    # ------------------------------------------------------------------
+
+    def _track_usage(self, state: AgentState, response) -> None:
+        """Price one LLM response, accumulate run cost, persist the usage row.
+
+        Called once per loop iteration in ``think()``.  Pricing is looked up
+        per-model via ``config.compute_call_cost`` (D2: think() runs Sonnet
+        while the summary runs Haiku, so a flat rate would misprice one of
+        them).  The row is written immediately — not at the end of think() —
+        so cost is recorded even if a later iteration crashes.
+        """
+        usage = response.usage
+        cache_read_tok = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_creation_tok = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        # Non-cached input = total input minus the tokens already in cache.
+        regular_in_tok = max(0, usage.input_tokens - cache_read_tok)
+
+        call_cost = config.compute_call_cost(
+            model=config.THINK_MODEL,
+            input_tokens=regular_in_tok,
+            output_tokens=usage.output_tokens,
+            cache_read_tokens=cache_read_tok,
+            cache_creation_tokens=cache_creation_tok,
+        )
+        state.run_cost_usd += call_cost
+
+        # The warning fires as soon as the cumulative cost crosses the cap;
+        # the loop itself reacts via _spend_cap_exceeded() on its NEXT
+        # iteration by forcing the final verdict (no further investigation).
+        spend_cap = os.getenv("ANTHROPIC_SPEND_CAP_USD")
+        if spend_cap and state.run_cost_usd > float(spend_cap):
+            print(
+                f"[WARNING] Estimated run cost ${state.run_cost_usd:.4f} exceeds "
+                f"ANTHROPIC_SPEND_CAP_USD=${spend_cap}"
+            )
+
+        if not self._dry_run:
             self._store.log_token_usage(
                 prod_period=state.python_rag.prod_period,
                 input_tokens=regular_in_tok,
@@ -615,9 +774,115 @@ class ModellingAgent:
                 cache_read_tokens=cache_read_tok,
                 cache_creation_tokens=cache_creation_tok,
                 estimated_cost_usd=call_cost,
+                model=config.THINK_MODEL,
             )
 
-        return decision
+    def _spend_cap_exceeded(self, state: AgentState) -> bool:
+        """True when the cumulative run cost has crossed ANTHROPIC_SPEND_CAP_USD.
+
+        Used by the think() loop to abort further investigation turns and
+        force the final verdict — the run still completes (a verdict is
+        always produced), it just stops spending on optional skill calls.
+        Read at call time so .env changes apply without a restart.
+        """
+        spend_cap = os.getenv("ANTHROPIC_SPEND_CAP_USD")
+        if not spend_cap:
+            return False
+        try:
+            return state.run_cost_usd > float(spend_cap)
+        except ValueError:
+            return False  # malformed cap value — treat as no cap
+
+    def _run_skill(
+        self, tool_block, state: AgentState, ctx: SkillContext
+    ) -> tuple[str, bool]:
+        """Execute one skill call requested by the LLM; return (content, ok).
+
+        This is the runner from plan §1.3–§1.4 — the single choke point where
+        every cross-cutting concern lives so individual skills can't skip it:
+
+          * **allowlist gate** — write-capable skills refused unless in
+            ``config.SKILL_ALLOW_WRITE`` (defence in depth; they're already
+            excluded from the tool list at __init__).
+          * **argument validation** — Pydantic via ``skill.validate_args``;
+            a violation returns a readable error the LLM can correct from.
+          * **anonymisation boundary** (plan §4.1) — the returned ``content``
+            is passed through ``anonymise()`` before it re-enters the LLM
+            conversation, as a backstop over the skills' own ctx.anon usage.
+          * **three-tier logging** — tier-2 step row + tier-3 trace per call,
+            under step name ``think.skill.<name>``.
+          * **skills_used tracking** — every attempted invocation is recorded
+            (even failed ones: an attempt consumed a turn of the budget).
+
+        Never raises: any failure becomes an (error_message, False) result
+        so a broken skill degrades the investigation, not the weekly run.
+        """
+        name = tool_block.name
+        state.skills_used.append(name)
+        t0 = _now()
+        t = time.monotonic()
+
+        # Resolve the skill.  An unknown name should be impossible (the LLM
+        # can only call tools we declared) but is handled for robustness.
+        try:
+            skill = self._skill_registry.get(name)
+        except KeyError:
+            return f"Unknown skill '{name}'.", False
+
+        # Defence in depth for the write gate (primary gate is the tool list).
+        if not skill.read_only and name not in config.SKILL_ALLOW_WRITE:
+            return (
+                f"Skill '{name}' is write-capable and not allowlisted "
+                f"(config.SKILL_ALLOW_WRITE).",
+                False,
+            )
+
+        raw_args = tool_block.input if isinstance(tool_block.input, dict) else {}
+
+        # Validate arguments; a schema violation goes back to the LLM as an
+        # is_error tool_result so it can fix its call on the next turn.
+        try:
+            args = skill.validate_args(raw_args)
+        except ValidationError as exc:
+            print(f"[think] skill {name}: invalid arguments — {exc}")
+            return f"Invalid arguments for skill '{name}': {exc}", False
+
+        # Run the skill.  Expected data problems come back as ok=False
+        # SkillResults; anything raised here is a programmer error that we
+        # still convert to a structured failure to protect the run.
+        try:
+            result = skill.run(args, ctx)
+        except Exception as exc:  # noqa: BLE001 — deliberate catch-all
+            print(f"[think] skill {name}: crashed — {type(exc).__name__}: {exc}")
+            return f"Skill '{name}' failed internally: {exc}", False
+
+        duration_ms = int((time.monotonic() - t) * 1000)
+        print(f"[think] skill {name}: {result.summary}")
+
+        if not self._dry_run:
+            # Tier 2: one step row per skill call (summary maps to
+            # SkillResult.summary — see the tier table in skills/base.py).
+            self._store.log_step(
+                f"think.skill.{name}",
+                t0,
+                result.summary,
+                status="ok" if result.ok else "error",
+            )
+            # Tier 3: full validated args + structured payload for audit.
+            self._store.log_trace(
+                f"think.skill.{name}",
+                input_data=args.model_dump(),
+                output_data=result.data if result.ok else {"error": result.error},
+                duration_ms=duration_ms,
+            )
+
+        if not result.ok:
+            return result.error or f"Skill '{name}' failed.", False
+
+        # Anonymisation backstop (plan §4.1): skills already alias names via
+        # ctx.anon, but the runner re-applies the full mapping over the
+        # prompt-bound content so a forgetful skill cannot leak a real name.
+        return anonymise(result.content, state.anon_mapping), True
 
     # ------------------------------------------------------------------
     # Act — display verdict, log audit, finalize session
@@ -669,6 +934,21 @@ class ModellingAgent:
                 f"  {r.company:12s}  {_RAG_SYMBOL.get(r.color, r.color.value.upper())}"
             )
 
+        # Investigations section: present only when the think() loop actually
+        # called skills, so plain runs keep the exact pre-Phase-2 report.
+        if state.skills_used:
+            print("\n── Investigations (skills used) ──")
+            # Collapse repeats into "name ×N" while preserving first-use order.
+            counts: dict[str, int] = {}
+            for name in state.skills_used:
+                counts[name] = counts.get(name, 0) + 1
+            print(
+                "  "
+                + ", ".join(
+                    name if n == 1 else f"{name} ×{n}" for name, n in counts.items()
+                )
+            )
+
         print("\n── Analyst Narrative ──")
         print(decision.narrative)
 
@@ -713,7 +993,9 @@ class ModellingAgent:
             }
             for r in state.python_rag.results
         ]
-        log_rag_run(prod, llm_rows, python_rows)
+        # skills_used is stored on every row of the run so the leaderboard
+        # can segment agreement rates (skills-assisted vs plain — plan §4.3).
+        log_rag_run(prod, llm_rows, python_rows, skills_used=state.skills_used or None)
 
         # ── Agreement count for the step log ─────────────────────────
         # A "match" requires both company name AND colour to be identical.

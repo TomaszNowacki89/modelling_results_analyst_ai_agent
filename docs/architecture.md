@@ -12,12 +12,19 @@ The system is an **observe → think → act** agent loop. Each run corresponds 
 2. **Thinks** — sends all metrics plus a markdown rules document to a language model, which returns a structured verdict (colour + conditions + narrative) for each company.
 3. **Acts** — displays the report, logs the LLM verdict alongside a deterministic Python cross-check, and finalises the session in three logging databases.
 
-The loop is intentionally simple — one production review per invocation, no multi-turn
-conversation. The main RAG-classification call is a single LLM request (retried only if
-it fails schema validation). Note that a run makes **at least two** LLM calls in total:
-the classification call in `think()` and a cheap one-paragraph summary call in
-`SessionStore.finalize()` during `act()`. The periodic `--refine-rules` cycle adds a
-separate Sonnet call, and `--dry-run` skips DB writes but still makes the LLM calls.
+The loop runs one production review per invocation. With skills **disabled**
+(the default), the RAG-classification step is a single LLM request on
+`config.THINK_MODEL` (Sonnet 4.6, decision D2), retried only if it fails schema
+validation. With skills **enabled** (`--skills`), `think()` becomes a bounded
+tool-use loop: the LLM may invoke registered analysis skills (metric history,
+period comparison, condition drill-down) before submitting its verdict — up to
+`config.SKILL_MAX_TURNS` investigation turns, spend-cap aware, always ending in
+the same structured verdict. See [`skills_layer.md`](skills_layer.md) §9.
+Either way, a run makes **at least two** LLM calls in total: the classification
+call(s) in `think()` plus a cheap one-paragraph Haiku summary call in
+`SessionStore.finalize()` during `act()`. The periodic `--refine-rules` cycle
+adds a separate Sonnet call, and `--dry-run` skips DB writes but still makes
+the LLM calls.
 
 ---
 
@@ -183,7 +190,7 @@ The few-shot block (block 3) is present only when recent analyst overrides exist
 placed **after** the rules block so that adding or updating overrides does not change the
 rules block's cache key.
 
-**Activation threshold:** Haiku 4.5 requires ≥ 4,096 tokens in the cached prefix. The current `rules.md` is ~2,600 tokens, so `cache_read_input_tokens` will be zero until the prefix grows (e.g. as few-shot analyst corrections accumulate and push the combined prefix past the threshold). The `cache_control` marker is structural groundwork — it activates silently once the prefix is large enough, with no further code change needed. The observable signal that the threshold has been crossed is a non-zero `cache_read_tokens` in the `--usage` report.
+**Activation threshold:** the minimum cacheable prefix is model-dependent — 1,024 tokens on Sonnet 4.6 (`config.THINK_MODEL` since decision D2), vs 4,096 on Haiku 4.5. The ~2,600-token `rules.md` block therefore clears Sonnet's threshold and caches on repeated `think()` calls within the TTL window (retry loop, skill-loop iterations, backfill sweeps) — where under Haiku it silently fell short. The observable signal is a non-zero `cache_read_tokens` in the `--usage` report.
 
 **Cache TTL vs run cadence:** The ephemeral cache has a ~5-minute TTL. The weekly scheduled run therefore never reads a warm cache across runs — caching pays off only when many calls happen within the TTL window: `--backfill-range` sweeps, holdout backfills, and the schema-validation retry loop. For the single weekly production run, the layout is groundwork rather than an active saving.
 
@@ -387,22 +394,27 @@ This eliminates two biases: **name bias** (model priors about real brands) and
 
 ## Cost Tracking
 
-Every `think()` call computes an estimated USD cost from the response's token usage,
-priced per component from `src/config.py`:
+Every LLM call in `think()` (one per loop iteration when skills are enabled) is
+priced **per model** via `config.compute_call_cost()` and the
+`config.MODEL_PRICING` table — necessary since decision D2 split the models:
+`think()` runs on Sonnet ($3/$15 per MTok) while the session summary stays on
+Haiku ($1/$5). Cache reads bill at ~10% of the input rate and 5-minute-TTL
+cache writes at 1.25×:
 
 ```
 regular_input = input_tokens - cache_read_tokens
-call_cost =  regular_input          * COST_INPUT_PER_MTOK       / 1e6
-          +  output_tokens          * COST_OUTPUT_PER_MTOK      / 1e6
-          +  cache_read_tokens      * COST_CACHE_READ_PER_MTOK  / 1e6   # ~10% of input
-          +  cache_creation_tokens  * COST_CACHE_WRITE_PER_MTOK / 1e6   # 1.25× input
+call_cost = compute_call_cost(model, regular_input, output_tokens,
+                              cache_read_tokens, cache_creation_tokens)
 ```
 
-The cumulative `run_cost_usd` is printed in the terminal report and persisted per run to
-the `token_usage` table. If `ANTHROPIC_SPEND_CAP_USD` is set and a run exceeds it, a
-warning is printed. `main.py --usage` (via `fetch_token_usage_report()` and
-`print_usage_report()`) aggregates the table into total/average cost, cumulative token
-counts, and the 10 most recent runs — with no agent run required.
+Each call writes its own `token_usage` row (with a `model` column) immediately,
+so cost is recorded even if a later loop iteration crashes. The cumulative
+`run_cost_usd` is printed in the terminal report. If `ANTHROPIC_SPEND_CAP_USD`
+is set, crossing it both prints a warning and makes the skill loop abort
+further investigation turns (the final verdict is still produced).
+`main.py --usage` aggregates the table into total/average cost, cumulative
+token counts, a per-model cost breakdown, and the 10 most recent runs — with
+no agent run required.
 
 Pricing constants in `config.py` carry a `COST_LAST_VERIFIED` date; verify against the
 current Anthropic pricing page before quoting figures.

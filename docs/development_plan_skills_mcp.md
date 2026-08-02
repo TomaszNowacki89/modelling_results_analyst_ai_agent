@@ -372,6 +372,9 @@ more valuable — run it in `--no-skills` mode as the stable baseline.
 
 Each phase is independently shippable and leaves the weekly run in a working state.
 
+Status: **Phase 1 ✅ done** (merged via PR #2) · **Phase 2 ✅ done** (this
+branch) · Phases 3–5 pending.
+
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **1. Skill foundation** (no loop change) | `skills/` package: contract, registry, discovery; 3 native read-only skills (`metric_history`, `period_comparison`, `condition_drilldown`); CLI `--skill` runner; unit tests per skill + registry | Skills run deterministically from CLI; `agent.py` untouched except imports; tests green |
