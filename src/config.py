@@ -27,6 +27,23 @@ LLM_RETRIES = 5
 # still occasionally produce different narrative wording.
 LLM_TEMPERATURE = 0
 
+# ── Skills layer (development plan §1.5, decisions D4/D5) ──────────────────
+# Master switch for the Phase 2 agentic tool loop in think().  Phase 1 ships
+# with the loop not yet implemented, and per decision D5 the scheduled weekly
+# run keeps skills OFF until segmented leaderboard data builds confidence.
+# The CLI --skill runner works regardless of this flag (it never calls the LLM).
+SKILLS_ENABLED = False
+
+# Maximum number of skill-calling turns think() may take before the runner
+# forces a final submit_rag_decision call (decision D4).  Bounds both cost
+# and run-to-run variance of the investigation loop.
+SKILL_MAX_TURNS = 5
+
+# Explicit allowlist of non-read-only skill names (e.g. future delivery
+# skills that post messages).  Empty = every write-capable skill is refused.
+# Read-only skills never need to be listed here.
+SKILL_ALLOW_WRITE: list[str] = []
+
 # Approximate token pricing for MODEL (USD per million tokens).
 # Last verified: 2026-06 — check platform.claude.com/docs/en/pricing before quoting costs.
 COST_LAST_VERIFIED = "2026-06"
