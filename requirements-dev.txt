@@ -1,5 +1,10 @@
-black
-isort
-flake8
-mypy
-pytest
+# Dev/CI tooling — pinned exactly so a new upstream release of a linter or
+# type checker cannot break CI overnight (this happened with mypy 2.3.0's
+# stricter [override] checking; see PR #2).  To upgrade: bump a pin locally,
+# run `make format` + the CI command set, fix any new findings, and commit
+# the pin bump together with the fixes.
+black==26.5.1
+isort==8.0.1
+flake8==7.3.0
+mypy==2.3.0
+pytest==9.1.1
