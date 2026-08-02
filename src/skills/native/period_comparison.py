@@ -40,7 +40,7 @@ class PeriodComparisonArgs(BaseModel):
 
 
 @register_skill
-class PeriodComparisonSkill(Skill):
+class PeriodComparisonSkill(Skill[PeriodComparisonArgs]):
     """Compare every metric across two periods, per company."""
 
     name = "period_comparison"

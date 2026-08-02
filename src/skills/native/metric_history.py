@@ -60,7 +60,7 @@ class MetricHistoryArgs(BaseModel):
 
 
 @register_skill
-class MetricHistorySkill(Skill):
+class MetricHistorySkill(Skill[MetricHistoryArgs]):
     """Fetch and characterise the recent weekly trajectory of one metric."""
 
     name = "metric_history"

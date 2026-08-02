@@ -27,13 +27,21 @@ testable exactly like the observe-phase modules (``stats.py``, ``change.py``).
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel
 
 # Default database path reused from the observe phase so skills read the same
 # simulation.db the agent reads, regardless of the process working directory.
 from data.db_fetcher import DB_PATH
+
+# Type variable binding a Skill subclass to its own argument schema.  Making
+# Skill generic over ArgsT lets each subclass type its run() method with its
+# concrete schema (e.g. ``run(self, args: MetricHistoryArgs, ...)``) without
+# violating the Liskov substitution principle — a plain ``args: BaseModel``
+# base signature would make every such narrowing an invalid override, which
+# mypy correctly rejects.
+ArgsT = TypeVar("ArgsT", bound=BaseModel)
 
 
 class AnonView:
@@ -166,8 +174,17 @@ class SkillResult(BaseModel):
     error: str | None = None
 
 
-class Skill(ABC):
+class Skill(ABC, Generic[ArgsT]):
     """Abstract base class every skill must subclass.
+
+    Generic over ``ArgsT`` — the skill's own argument schema.  A subclass
+    declares the binding in its base list and is then free to use the
+    concrete type in its ``run()`` signature::
+
+        class MetricHistorySkill(Skill[MetricHistoryArgs]):
+            input_schema = MetricHistoryArgs
+            def run(self, args: MetricHistoryArgs, ctx: SkillContext) -> SkillResult:
+                ...
 
     Class attributes (declared, not instance state — a skill instance is
     stateless and shared, so all per-call data flows through ``run()``
@@ -199,11 +216,17 @@ class Skill(ABC):
     # __init__.  Subclasses override them with concrete values.
     name: ClassVar[str]
     description: ClassVar[str]
-    input_schema: ClassVar[type[BaseModel]]
     read_only: ClassVar[bool] = True
 
+    # input_schema deliberately has NO ClassVar wrapper: the typing spec
+    # forbids type variables inside ClassVar, and binding it to ArgsT is what
+    # lets validate_args() return the subclass's concrete schema type.  It is
+    # still assigned at class level in every subclass, exactly like the
+    # ClassVar attributes above.
+    input_schema: type[ArgsT]
+
     @abstractmethod
-    def run(self, args: BaseModel, ctx: SkillContext) -> SkillResult:
+    def run(self, args: ArgsT, ctx: SkillContext) -> SkillResult:
         """Execute the skill with validated arguments and a read-only context.
 
         Parameters
@@ -241,7 +264,7 @@ class Skill(ABC):
             "input_schema": self.input_schema.model_json_schema(),
         }
 
-    def validate_args(self, raw: dict) -> BaseModel:
+    def validate_args(self, raw: dict) -> ArgsT:
         """Validate raw argument dict into a typed ``input_schema`` instance.
 
         Thin wrapper kept as a method (rather than callers touching

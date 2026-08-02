@@ -56,7 +56,7 @@ class ConditionDrilldownArgs(BaseModel):
 
 
 @register_skill
-class ConditionDrilldownSkill(Skill):
+class ConditionDrilldownSkill(Skill[ConditionDrilldownArgs]):
     """Explain exactly why a RAG condition passed or failed, with numbers."""
 
     name = "condition_drilldown"

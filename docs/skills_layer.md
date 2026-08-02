@@ -54,8 +54,10 @@ LLM. The dependency direction for the loop is `agent → skills`, one-way.
 
 ### 3.1 `Skill` — the abstract base class
 
-Every skill subclasses `Skill` and declares four class attributes plus one
-method:
+Every skill subclasses `Skill[ItsArgsSchema]` — the base class is generic
+over the argument schema, so each subclass can type `run()` with its own
+concrete schema without violating override compatibility (mypy's `[override]`
+check) — and declares four class attributes plus one method:
 
 | Member | Type | Purpose |
 |---|---|---|
@@ -228,7 +230,8 @@ verbatim, it **cannot drift** from the actual cross-check logic.
    `description` on every `Field(...)`: those strings become the per-argument
    documentation the LLM reads in Phase 2. Use `json_schema_extra={"enum":
    [...]}` for closed choices, `ge`/`le` for numeric bounds.
-3. **Subclass `Skill`** and decorate with `@register_skill`. Write the class
+3. **Subclass `Skill[YourArgs]`** (binding the generic to your schema from
+   step 2) and decorate with `@register_skill`. Write the class
    `description` for the LLM: what question the skill answers, when to call
    it, and when *not* to (steer it away from re-fetching data it already has).
 4. **Implement `run(args, ctx)`**:
